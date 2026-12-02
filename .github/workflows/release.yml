@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Verify & Publish to npm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          # Omit registry-url so setup-node does not write an empty _authToken that breaks npm OIDC Trusted Publishing.
+      - name: Verify release tag matches package.json version
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          TAG="${GITHUB_REF_NAME#v}"
+          if [ "$TAG" != "$PKG_VERSION" ]; then
+            echo "Release tag ($GITHUB_REF_NAME) does not match package.json version ($PKG_VERSION)"
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run test:types
+      - run: npm run test:browser
+      - run: npx --yes publint --strict
+      - run: npx --yes @arethetypeswrong/cli --pack --profile esm-only
+      - run: npm publish --provenance --access public

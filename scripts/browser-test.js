@@ -65,7 +65,10 @@ async function main() {
   /** @type {import('node:child_process').ChildProcess | null} */
   let chrome = null
   try {
-    chrome = spawn(browser, ['--headless=new', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'], { stdio: 'ignore' })
+    const ciFlags = process.env.CI
+      ? ['--no-sandbox', '--disable-dev-shm-usage', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+      : []
+    chrome = spawn(browser, ['--headless=new', '--no-first-run', '--no-default-browser-check', ...ciFlags, `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'], { stdio: 'ignore' })
     // The browser writes the port it chose, and the path to talk to it, into the profile.
     let active = ''
     for (let i = 0; i < 200 && !active; i++) {
