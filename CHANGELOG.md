@@ -3,6 +3,15 @@
 Changes are grouped as Added, Changed, Deprecated, Removed, Fixed and Experimental, and each release lists its date.
 What counts as stable is set out in [docs/stability.md](docs/stability.md).
 
+## 0.1.1 - 2026-12-03
+
+### Added
+
+- GitHub Actions CI workflow covering Node tests, typecheck, `.d.ts` consumer checks, `publint`, `@arethetypeswrong/cli`
+  and headless Linux Browser E2E (Canvas 2D, WebGL2 via SwiftShader, SVG and WebCodecs).
+- GitHub Actions release workflow with npm OIDC Trusted Publishing and provenance attestation.
+- CI, npm version and license badges in `README.md`.
+
 ## 0.1.0 - 2026-12-02
 
 Initial pre-1.0 release.

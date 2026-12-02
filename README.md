@@ -1,5 +1,9 @@
 # motlab.js
 
+[![CI](https://github.com/staryone/motlab.js/actions/workflows/ci.yml/badge.svg)](https://github.com/staryone/motlab.js/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/motlab.js)](https://www.npmjs.com/package/motlab.js)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 JavaScript deterministic motion engine.
 
 A scene is a tree of nodes whose properties are functions of time, so every frame is a pure function of `t`. The same
@@ -8,7 +12,7 @@ sheets, played live, or paired with a CLI renderer for MP4 video export. Zero ru
 
 [API reference](llms.txt) | [Stability](docs/stability.md) | [Changelog](CHANGELOG.md) | [Contributing](CONTRIBUTING.md)
 
-> Pre-1.0 release (`0.1.0`). The API may change before `1.0.0`.
+> Pre-1.0 release (`0.1.1`). The API may change before `1.0.0`.
 
 ## Installation
 

@@ -2,7 +2,7 @@
 
 > JavaScript deterministic motion engine, with no runtime dependencies. A scene is a tree of
 > nodes whose properties are functions of time. `scene.evaluate(t)` turns it into a display list for any t, in any
-> order, and a renderer draws that list. Release 0.1.0: the API below is what exists today.
+> order, and a renderer draws that list. Release 0.1.1: the API below is what exists today.
 
 ## The one rule
 
