@@ -1,0 +1,107 @@
+{
+  "name": "motlab.js",
+  "version": "0.1.0",
+  "description": "JavaScript deterministic motion engine.",
+  "keywords": [
+    "animation",
+    "motion",
+    "deterministic",
+    "timeline",
+    "canvas",
+    "webgl2",
+    "svg",
+    "video",
+    "physics",
+    "rig",
+    "game"
+  ],
+  "homepage": "https://github.com/staryone/motlab.js#readme",
+  "bugs": {
+    "url": "https://github.com/staryone/motlab.js/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/staryone/motlab.js.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./renderer/canvas2d": {
+      "types": "./types/renderer/canvas2d.d.ts",
+      "default": "./src/renderer/canvas2d.js"
+    },
+    "./renderer/svg": {
+      "types": "./types/renderer/svg.d.ts",
+      "default": "./src/renderer/svg.js"
+    },
+    "./renderer/webgl2": {
+      "types": "./types/renderer/webgl2.d.ts",
+      "default": "./src/renderer/webgl2.js"
+    },
+    "./addons/*": {
+      "types": "./types/addons/*.d.ts",
+      "default": "./src/addons/*.js"
+    },
+    "./adapters/*": {
+      "types": "./types/adapters/*.d.ts",
+      "default": "./src/adapters/*.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "sideEffects": false,
+  "files": [
+    "src",
+    "types",
+    "docs",
+    "llms.txt",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "test:browser": "node scripts/browser-test.js",
+    "typecheck": "tsc -p tsconfig.core.json && tsc -p tsconfig.json",
+    "types": "tsc -p tsconfig.types.json",
+    "test:types": "npm run types && tsc -p test/types/tsconfig.json",
+    "prepack": "npm run types"
+  },
+  "peerDependencies": {
+    "@dimforge/rapier2d-deterministic-compat": ">=0.19.0",
+    "@rive-app/canvas-advanced": "^2.0.0",
+    "lottie-web": "^5.10.0",
+    "pixi.js": "^8.0.0",
+    "three": ">=0.170.0"
+  },
+  "peerDependenciesMeta": {
+    "@dimforge/rapier2d-deterministic-compat": {
+      "optional": true
+    },
+    "@rive-app/canvas-advanced": {
+      "optional": true
+    },
+    "lottie-web": {
+      "optional": true
+    },
+    "pixi.js": {
+      "optional": true
+    },
+    "three": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@dimforge/rapier2d-deterministic-compat": "0.21.0",
+    "@rive-app/canvas-advanced": "2.51.0",
+    "@types/three": "0.187.0",
+    "lottie-web": "5.13.0",
+    "pixi.js": "8.23.0",
+    "three": "0.187.0",
+    "typescript": "7.0.2"
+  }
+}

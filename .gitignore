@@ -1,0 +1,13 @@
+node_modules/
+# Made from the JSDoc by npm run types, and packed by npm pack.
+/types/
+
+# Planning notes, research and the local gallery kept outside the repository
+gallery/
+ARAH.md
+FASE.md
+API.md
+EDITOR.md
+reports/
+research_notes/
+.claude/

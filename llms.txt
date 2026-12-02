@@ -1,0 +1,794 @@
+# motlab.js
+
+> JavaScript deterministic motion engine, with no runtime dependencies. A scene is a tree of
+> nodes whose properties are functions of time. `scene.evaluate(t)` turns it into a display list for any t, in any
+> order, and a renderer draws that list. Release 0.1.0: the API below is what exists today.
+
+## The one rule
+
+Every frame must be a pure function of time. Draw the same thing every time you get the same `t`.
+
+- Never call `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, `Date.now`, `new Date()`,
+  `performance.now` or `requestAnimationFrame` inside a scene. They throw while a scene is evaluated or drawn. Use
+  `rand(...keys)` for randomness and `t` for time.
+- Never keep state that changes from frame to frame (counters, arrays you push to, "previous value" variables).
+- Build nodes once, outside time functions, unless the structure itself must change over time.
+- Check your scene with `verify(scene)`. It evaluates every frame in order and shuffled and reports what changed.
+
+## Imports
+
+```js
+import { scene, timeline, group, rect, ellipse, text, image, video, mesh, transition, shape, draw, instances, STRIDE,
+  EFFECTS, TRANSITIONS, path, component, track, key, ease, spring, step, loop, delay, speed, add, mul, map, wiggle,
+  rand, noise, stagger, markers, at, clamp, lerp, prog, verify, hash, dmath, simulate, prepare, memoryStore,
+  inputTrack, VERSION } from 'motlab.js'
+import { canvas2d, verifyPixels, toPNG, toPNGSequence, toSpriteSheet, planSpriteSheet } from 'motlab.js/renderer/canvas2d'
+import { svg } from 'motlab.js/renderer/svg'
+import { webgl2 } from 'motlab.js/renderer/webgl2'   // also exports its own verifyPixels and toPNG
+import { blur, glow, diffusion, grain, para, vignette, satsuei } from 'motlab.js/addons/fx'
+import { mix, oklch, oklab, srgb, linearGradient, radialGradient, parse as parseColor } from 'motlab.js/addons/color'
+import { parse as parsePath, length, trim, along, toCurves } from 'motlab.js/addons/path'
+import { animate, cascade, range, wiggly } from 'motlab.js/addons/text'
+import { bind } from 'motlab.js/addons/dom'
+import { player } from 'motlab.js/addons/player'
+import { xsheet, on, slot, palette, aseprite, spriteSheet, sprite, onion, lightTable } from 'motlab.js/addons/cel'
+import { camera, plane, vcam, shots, follow, trauma, shake, punch } from 'motlab.js/addons/camera'
+import { cloner, grid, radial, line, points, onPath, radialField, linearField, noiseField, invert, transform,
+  timeOffset, jitter } from 'motlab.js/addons/clone'
+import { particles } from 'motlab.js/addons/particles'
+import { rig, driver, driven, ik, fabrik, aim, limit, pendulum, layers, bonesView } from 'motlab.js/addons/rig'
+import { keyform, blendShapes, shapeType, lattice, warp, skin, gridMesh } from 'motlab.js/addons/deform'
+import { trace } from 'motlab.js/addons/trace'
+import { physics, circle, box, pin, link, simParticles } from 'motlab.js/addons/physics'
+import { machine, blendTree } from 'motlab.js/addons/machine'
+import { decodeAudio, analyze, levels, pulse, beatClock, beatMarkers, playSound } from 'motlab.js/addons/audio'
+import { demux, openVideo } from 'motlab.js/addons/media'
+import { edit, clip, gap, cuts, split, ripple, roll, slip, slide, footage, toOTIO, fromOTIO } from 'motlab.js/addons/edit'
+import { controls, recorder, fromRecording } from 'motlab.js/addons/input'
+import { game } from 'motlab.js/addons/game'
+import { rapier } from 'motlab.js/adapters/rapier'           // these need the library installed, see Adapters
+import { lottie } from 'motlab.js/adapters/lottie'
+import { rive } from 'motlab.js/adapters/rive'
+import { threeLayer, threeTexture } from 'motlab.js/adapters/three'
+import { pixiLayer, pixiTexture } from 'motlab.js/adapters/pixi'
+import { canvasLayer, sceneCanvas } from 'motlab.js/adapters/canvas'
+```
+
+In a page without a bundler, import from the files: `./src/index.js`, `./src/renderer/<name>.js`,
+`./src/addons/<name>.js` and `./src/adapters/<name>.js`.
+
+## Values and time
+
+A Value is a constant or a function `(t) => value`, where `t` is in seconds. Every node prop accepts a Value.
+
+- `track(keys, { before, after })` returns `(t) => value`. Keys are `[t, value]`, `[t, value, ease]` or
+  `key(t, value, { ease })`, sorted by time. The ease on a key shapes the segment that ends at that key; the default
+  is linear. Values are numbers or same-length arrays of numbers. `before`/`after`: `'hold'` (default), `'cycle'`,
+  `'pingpong'`, `'extend'`. `track.duration` is the time of the last key. `track.velocity(t)` is the derivative.
+- `ease`: `linear`, `inSine outSine inOutSine`, `inQuad outQuad inOutQuad`, `inCubic outCubic inOutCubic`,
+  `inQuart outQuart inOutQuart`, `inExpo outExpo inOutExpo`, `inBack outBack inOutBack`, `outBounce`, `hold`
+  (keeps the start value, then jumps at the end of the segment). Builders: `ease.bezier(x1, y1, x2, y2)` (same as CSS
+  cubic-bezier) and `ease.steps(n)`.
+- `spring({ duration, bounce })` or `spring({ stiffness, damping, mass, velocity })` returns `(t) => 0..1`. It is 0
+  before t = 0 and exactly 1 from `spring.duration` on. With `duration`, that is when it settles. `bounce` is 0 (no
+  overshoot) up to below 1. Map it to your range: `t => 300 + 200 * pop(t)`.
+- Combinators return new functions of time: `step(f, { rate: 24, on: 2 })` (hold each drawing for 2 frames at 24
+  fps, "on twos"), `loop(f, { period, mode: 'cycle' | 'pingpong' })`, `delay(f, seconds)`, `speed(f, factor)`,
+  `add(a, b, ...)`, `mul(a, b, ...)` (numbers or arrays; a number applies to every element), `map(f, (value, t) => ...)`,
+  `wiggle({ freq, amp, octaves, seed })` (smooth random motion around 0, like After Effects wiggle).
+- `rand(...keys)` is a number in [0, 1) hashed from its keys: the same keys always give the same number.
+  `rand.range(min, max, ...keys)`, `rand.int(min, max, ...keys)` (both ends included), `rand.pick(list, ...keys)`.
+  Use a seed name and the index: `rand('stars', i, 'x')`.
+- `noise.simplex1(x, { seed })` to `simplex4`, `noise.fbm1(x, { octaves, lacunarity, gain, seed })` to `fbm4`, and
+  `noise.loop2(x, y, t, { period, freq, seed })`, which repeats exactly every `period` seconds. All return -1..1.
+- Helpers: `at(value, t)`, `clamp(x, min = 0, max = 1)`, `lerp(a, b, k)`, `prog(t, a, b)` (0..1 between two times).
+
+## Nodes
+
+Every node takes these props: `id` (letters, digits, `-`, `_`; unique in the scene), `x`, `y` (px from the parent),
+`rotation` (degrees, clockwise), `scale` (number or `[sx, sy]`), `skew` (degrees, like CSS skewX, between rotation
+and scale), `anchor` (`[ax, ay]` in px: the point that `x, y`
+place and that rotation and scale turn around), `opacity` (0..1, multiplies into children), `visible`, `z` (draw
+order among siblings; higher is in front), `blend` (`'normal'`, `'multiply'`, `'screen'`, `'overlay'`, `'darken'`,
+`'lighten'`, `'color-dodge'`, `'color-burn'`, `'hard-light'`, `'soft-light'`, `'difference'`, `'exclusion'`, `'hue'`,
+`'saturation'`, `'color'`, `'luminosity'`, `'add'`).
+
+- `group(props, children)`: children is an array of nodes, or a pure function `(t) => nodes`.
+- `rect({ w, h, radius })`: from (0, 0) to (w, h). Set `anchor: [w / 2, h / 2]` to place it by its center.
+- `ellipse({ w, h })`: fills the box from (0, 0) to (w, h).
+- `shape({ path })` with `path()`: `moveTo lineTo bezierCurveTo quadraticCurveTo arc arcTo ellipse rect roundRect
+  closePath`, the same as Path2D. Angles in `arc` and `ellipse` are radians.
+- Shapes take `fill`, `stroke`, `strokeWidth`, `lineCap`, `lineJoin`, `dash`, `dashOffset`. With neither fill nor
+  stroke they fill black.
+- `text({ text, font, align, baseline, fill, stroke, strokeWidth, lineHeight, width, split, perUnit })`: drawn at
+  (0, 0) of the node, like `fillText`. `font` is a CSS font string such as `'700 64px Inter'`. `\n` breaks lines,
+  `lineHeight` is in px (default 1.2 times the font size) and `width` wraps at spaces. A font family that is not
+  generic (`sans-serif`, `serif`, `monospace`, `system-ui` and the like) must be listed in the scene's
+  `assets.fonts`, or evaluating the text throws, so every machine draws the same letters.
+- `image({ src, w, h, crop, smooth })`: `src` is a key of the scene's `assets.images`. `crop: [x, y, w, h]` draws only
+  that part of the source (w and h default to the crop's size); `smooth: false` keeps pixel art sharp when scaled.
+- `video({ src, time, w, h, crop, smooth })`: a frame of footage. `src` is a key of the scene's `assets.videos` (MP4
+  files: H.264, HEVC, VP9 or AV1); `time` is the moment of the footage to show, in its own seconds, and defaults to
+  the node's local time. The frame for every time is exact.
+- `mesh({ src, points, uvs, triangles, smooth })`: an image from `assets.images` drawn through triangles whose points
+  can move, like an ArtMesh in Live2D or a mesh in Spine. `points` (a Value) and `uvs` are flat `x, y` lists of the
+  same length: where each vertex sits in node px, and which image px it shows. `triangles` holds three vertex indices
+  per triangle. `gridMesh` from the deform addon builds all three over a box; bend the picture by passing its points
+  through `warp`, `skin` or a keyform.
+- `transition({ progress, effect, params, box }, [from, to])`: mixes two nodes. `progress` runs 0 (all `from`) to 1
+  (all `to`). `effect` is one of `TRANSITIONS`: `'fade'` (default), `'wipe'` and `'slide'` (`angle` in degrees,
+  wipe also `softness`), `'circle'` (`x`, `y` as 0..1 of the area, `softness`), `'zoom'` (`strength`), `'dissolve'`
+  (`size` in px). Set those in `params`. `effect` can also be `{ glsl }`, a gl-transitions shader
+  (`vec4 transition(vec2 uv)` using `getFromColor`, `getToColor`, `progress` and `ratio`; uniforms come from
+  `params`), which only the WebGL2 renderer runs. Without `box` it plays across the whole frame, like a cut between
+  shots. `box: [x, y, w, h]` in node px plays it across that area, such as a phone screen, and draws nothing outside.
+- `instances({ base, data, colors })`: many copies of one shape, text or image node in a single display item.
+  `data` is a Value giving a `Float32Array` with `STRIDE` (7) numbers per copy: x, y, rotation in degrees, scale x,
+  scale y, opacity, and an index into `colors` (-1 keeps the base's fill). Return a new array on every call. Cloners
+  and particles build these for you.
+- `draw({ draw: (ctx, t) => { ... } })`: free drawing with the canvas API. `ctx` already has the node's transform and
+  opacity. It must be pure too.
+
+Colours are CSS strings. `fill` and `stroke` also take a gradient from the color addon.
+
+## Layers: blend, matte, precomp, motion blur
+
+These props work on `group` and component instances. A group with any of them is composited as one layer, so its
+opacity and blend apply to the whole.
+
+- `blend: 'screen'` blends the group as one layer with what is under it.
+- `isolate: true` composites the children first, so overlapping children do not show through each other at low opacity.
+- `matte: { node, mode }` shows the group only where `node` is drawn. `mode` is `'alpha'` (default),
+  `'alpha-inverted'`, `'luma'` or `'luma-inverted'`. The matte node uses the group's coordinates and time and is not
+  drawn by itself. Text makes a good matte: `matte: { node: text({ text: 'SALE', font: '900 200px sans-serif' }) }`.
+- `time: t => t / 2` remaps time for the children, like an After Effects precomp: slow motion, freeze frames
+  (`time: 1.2`) or reverse (`time: t => 3 - t`).
+- `motionBlur: { samples: 8, shutter: 1 / 60 }` averages moments across the shutter, including the group's own motion.
+- `effects: [glow(), grain()]` runs image effects over the layer, in order. Every parameter may be a Value. The fx
+  addon builds them: `blur(radius)`, `glow({ radius, strength, threshold })` (what is brighter than `threshold` 0..1
+  spreads and is screened back on), `diffusion({ radius, strength })` (the soft bloom of anime photography),
+  `grain({ amount, size, seed })` (new noise every frame, the same each time a frame is drawn),
+  `para({ from, to, angle, blend, opacity })` (a gradient laid over the layer, inside its shape) and
+  `vignette({ strength, radius })`. `satsuei()` returns the anime finishing pass as a list (diffusion, a warm light
+  from above, a vignette, fine grain); pass `false` or options per part: `satsuei({ vignette: false })`. Spread it
+  into the list: `effects: [glow(), ...satsuei()]`. Defaults are in `EFFECTS`.
+
+## Colour (motlab.js/addons/color)
+
+- `mix(a, b, k, space)` blends two CSS colours; `space` is `'oklab'` (default), `'oklch'` or `'srgb'`.
+- Tracks blend colours with a type: `fill: track([[0, '#0b1020'], [2, '#ff5a1f']], { type: oklch })`.
+- `linearGradient({ from: [x0, y0], to: [x1, y1], stops: [[0, '#f60'], [1, '#60f']], space: 'oklch' })` and
+  `radialGradient({ from, r0, to, r1, stops })` give a fill or stroke, in the node's own coordinates.
+- `parseColor` reads hex, `rgb()`, `hsl()`, `oklab()`, `oklch()` and basic names (black, white, red, navy, ...).
+
+## Paths (motlab.js/addons/path)
+
+- `parsePath('M10 10 C 50 80, 150 80, 190 10')` reads SVG path data into a path.
+- `length(p)` is its length in px. `trim(p, start, end)` keeps the part between two fractions of the length:
+  `shape({ path: t => trim(p, 0, prog(t, 0, 1)), stroke: '#fff', strokeWidth: 6 })` draws a line on.
+- `along(p, k)` gives `{ x, y, angle }` at fraction k, for moving things along a path:
+  `x: t => along(p, prog(t, 0, 2)).x`, `rotation: t => along(p, prog(t, 0, 2)).angle`.
+- `toCurves(p)` redraws a path with moves, lines, cubics and closes only (arcs, ellipses and rounded corners become
+  cubics), so deformers can move every point.
+
+## Text animation (motlab.js/addons/text)
+
+Set `split: 'grapheme'` (or `'word'`, `'line'`) on a text node and give `perUnit` one or more functions. Each unit gets
+offsets from where the layout puts it: `x`, `y`, `rotation` (around its centre), `scale`, `opacity`, `fill`.
+
+```js
+text({
+  text: 'HELLO', font: '900 120px sans-serif', align: 'center', baseline: 'middle', fill: '#fff', split: 'grapheme',
+  perUnit: animate(cascade({ each: 0.06, duration: 0.6, ease: ease.outBack }), { y: 80, rotation: -20, opacity: 0 }),
+})
+```
+
+- `animate(selector, { x, y, rotation, scale, opacity })`: where a fully selected unit goes. x, y and rotation are
+  offsets; scale and opacity are the values at full selection.
+- `cascade({ each, duration, ease, from, delay, direction })`: units arrive one after another (`direction: 'out'`
+  makes them leave). Spaces are skipped.
+- `range({ start, end, offset, shape })`: selects a span of the text by fraction, like After Effects' range selector;
+  animate `offset` to sweep it. `shape` is `'square'`, `'rampUp'`, `'rampDown'`, `'triangle'`, `'round'`, `'smooth'`.
+- `wiggly({ min, max, freq, seed, correlation })`: a changing random amount per unit.
+- A plain function works too: `perUnit: (i, n, t, unit, units) => ({ y: 10 * Math.sin(t * 4 + i) })`.
+
+## Cel animation (motlab.js/addons/cel)
+
+Exposure sheets, drawing swaps, indexed palettes and sprite sheets, timed the way 2D studios time them.
+
+```js
+const sheet = xsheet({ rate: 24, end: 'loop', columns: {
+  body: '1 . 2 . 3 . 4 .',          // one token per frame at 24 fps: on twos
+  eyes: 'o:50 c:3 o:40',            // 'name:n' holds for n frames
+} })
+const colours = palette({ day: { skin: '#ffd9bc', line: '#2a1f1d' }, night: { skin: '#b7a5c8', line: '#0d0a14' } },
+  { use: 'night' })
+const hero = slot({ id: 'hero', x: 400, show: sheet.column('body'), drawings: { 1: pose1, 2: pose2, 3: pose3, 4: pose4 } })
+rect({ w: 60, h: 90, fill: colours('skin'), stroke: colours('line') })
+```
+
+- `xsheet({ rate, end, columns })`: tokens are a drawing name, `.` or `|` (hold), `-`, `x` or `×` (empty cel), each
+  optionally `:n` frames. A column cannot start with a hold. `end` is `'hold'` (default), `'loop'` or `'blank'` and
+  applies to each column at its own length. `sheet.cell(column, t)` is the drawing name or null;
+  `sheet.column(column)` is the same as a Value; `sheet.keys(column)` lists the times the drawing changes.
+- `slot({ show, drawings, skins, skin, ...groupProps })` shows `drawings[show(t)]` (null shows nothing). Its own
+  transform stays put while drawings swap. `skins: { winter: { 2: coatPose } }` with `skin: 'winter'` replaces only
+  the drawings the skin names.
+- `on(2)` is a `time` remap: `group({ time: on(2) }, children)` animates the children on twos while the group's own
+  x, y and the rest still move on ones.
+- `palette(sets, { use })` returns `style => colour`. Every set must name the same styles. `use` may be a function of
+  t to switch sets over time (a hit flash). Swap `use` to make a night version without touching any drawing.
+- `aseprite(json)` reads Aseprite's sprite sheet JSON with durations, trim and tags (forward, reverse, pingpong,
+  repeat). `spriteSheet({ count, columns, size: [w, h], fps })` describes a sheet of equal frames.
+  `sprite({ sheet, src, tag, frame, smooth, ...groupProps })` plays it; its box is the full frame from (0, 0), so set
+  `anchor` at the feet. Aseprite sheets draw sharp by default.
+- `onion(node, { before, after, step, keys, opacity, colors })` adds faded copies before (red) and after (green).
+  Pass `keys: sheet.keys('body')` to step by drawing instead of by `step` seconds. `lightTable(node, { at: [t1, t2] })`
+  pins copies at fixed times. Both are ordinary nodes, so they render and verify.
+
+## Camera (motlab.js/addons/camera)
+
+```js
+const view = shots([
+  { at: 0, view: vcam({ position: follow(t => [heroX(t), 0], { duration: 1.2, lead: 0.3 }),
+    shake: shake({ trauma: trauma([{ at: 2, amount: 0.8 }]) }) }) },
+  { at: 4, view: { x: 600, y: -80, zoom: 1.5 }, blend: 0.8 },
+])
+camera({ view, size: [1280, 720] }, [
+  plane(-3000, [mountains]),   // far: pans at a quarter speed, drawn at screen size
+  plane(-1000, [hills]),
+  ground, hero,                // z = 0: the main plane
+  plane(300, [grass]),         // in front: passes faster
+])
+```
+
+- `camera({ view, size, focal = 1000 }, children)` frames its children through a view: `{ x, y }` is the world point at
+  the frame's centre, `zoom` scales like a lens, `rotation` rolls in degrees, `dolly` moves the camera in px (near
+  planes grow faster than far ones), `ox, oy` shift the picture (shake). Each child's `z` is its depth in px toward
+  the viewer: `z = -focal` moves at half speed and looks half size. Children at or behind the camera hide.
+- `plane(z, children)` scales a group so its children look their drawn size when the camera rests at zoom 1 and dolly
+  0. Draw plane contents around (0, 0), the point the resting camera centres.
+- `vcam({ x, y, position, zoom, rotation, dolly, shake })` builds a view from Values. `shots([{ at, view, blend, ease }])`
+  cuts, or blends over `blend` seconds from what was showing. Zoom blends on a log scale.
+- `follow(target, { duration, lead })` trails a number or `[x, y]` Value like a critically damped spring: no
+  overshoot, caught up after `duration` seconds. It is exact and pure, so frames can be computed in any order.
+- `trauma(hits, { decay })` is a 0..1 level from `[{ at, amount }]` hits, draining `decay` per second.
+  `shake({ trauma, x, y, rotation, freq, seed })` turns its square into noise offsets for `vcam`'s `shake`.
+  `punch(hits, { duration, freq })` jumps to each amount and rings back to 0: `zoom: t => 1 + kick(t)`.
+
+## Cloners (motlab.js/addons/clone)
+
+```js
+const pop = track([[0, 0], [0.5, 1, ease.outBack]])
+cloner({
+  x: 640, y: 360,
+  base: rect({ w: 40, h: 28, radius: 5, anchor: [20, 14], fill: '#2b3140' }),
+  layout: grid({ count: [20, 15], spacing: [56, 40] }),   // 300 copies centred on (0, 0)
+  colors: ['#ff7a45'],
+  effectors: [
+    timeOffset({ seconds: 1, field: invert(radialField({ radius: 800 })) }),   // a wave from the centre
+    transform({ scale: pop }),                                               // played at each copy's own time
+    jitter({ rotation: 4, seed: 'deck' }),
+    (clone, t) => { if (clone.i % 7 === 0) clone.color = 0 },               // any function is an effector
+  ],
+})
+```
+
+- Layouts: `grid({ count: [columns, rows], spacing })`, `radial({ count, radius, start, sweep, align })` (tops face
+  outward), `line({ count, from, to })`, `points([[x, y, rotation?], ...])`, `onPath(path, { count, align, closed })`.
+- Fields give 0..1 by position and time: `radialField({ center, radius, softness, ease })` (animate `radius` for a
+  spreading wave), `linearField({ from, to, ease })`, `noiseField({ scale, speed, seed })`, `invert(field)`, or any
+  `(x, y, t) => number`.
+- Effectors run in order on `{ i, n, x, y, rotation, sx, sy, opacity, color, t }`. `transform({ x, y, rotation,
+  scale, opacity, field })` adds or multiplies by the field's weight; its values may be functions
+  `(t, clone) => number`, read at the copy's own time. `timeOffset({ seconds, each, field })` delays that time.
+  `jitter({ x, y, rotation, scale, opacity, time, freq, seed, field })` adds fixed random offsets, or drifting ones
+  with `freq`.
+- The result is one `instances` item however many copies there are.
+
+## Particles (motlab.js/addons/particles)
+
+```js
+particles({
+  base: ellipse({ w: 8, h: 8, anchor: [4, 4] }),
+  rate: 120, start: 0, end: 3,             // births per second, evenly
+  bursts: [{ at: 1.5, count: 200 }],
+  origin: t => [heroX(t), 300],            // read at each particle's birth, so a moving emitter leaves a trail
+  area: { radius: 20 },                    // or { w, h }
+  life: [0.6, 1.4], speed: [200, 600], angle: [-120, -60],   // [min, max] picks per particle
+  gravity: [0, 400], drag: 1.2, spin: [-180, 180],
+  grow: u => 1 - 0.5 * u, opacity: u => 1 - u,   // u runs 0..1 over each particle's life
+  colors: ['#ffd166', '#ff7a45'], blend: 'add', seed: 'sparks',
+})
+```
+
+Each particle's state follows from its birth time, its own random numbers and its age, with exact gravity and drag,
+so any frame can be drawn first and scrubbing backwards is free. Also: `rotation`, `align: true` (face the direction
+of travel), `scale`, `turbulence: { amount, freq }`, and `color: (u, random) => index` to pick colours over life.
+`rate` is a constant; use bursts or several emitters for changing rates.
+
+## Rigs (motlab.js/addons/rig)
+
+A rig is solved once per time and read by any number of nodes. Bone props and params take a constant, a function of
+t, or a `driver` that names other rig values. The evaluation order comes from those names, and a rig whose values
+depend on themselves throws when it is built.
+
+```js
+const r = rig({
+  params: { turn: track([[0, -1], [2, 1]]), reach: track([[0, 0], [1, 1]]) },
+  bones: {
+    body: { x: 0, y: 0 },
+    head: { parent: 'body', y: -160, rotation: driver('turn', turn => 8 * turn) },
+    hair: { parent: 'head', y: -90, length: 30, rotation: driver('head.angle', track([[-20, -60], [20, -120]])) },
+    upper: { parent: 'body', x: 80, y: -100, length: 50 },
+    lower: { parent: 'upper', x: 50, length: 45 },
+  },
+  constraints: [ik({ bones: ['upper', 'lower'], target: t => [150, -200], mix: driver('reach') })],
+})
+
+group({ x: 640, y: 600 }, [                       // rig space: every bone() below is relative to this group
+  group({ ...r.bone('body') }, [bodyShape]),
+  group({ ...r.bone('head') }, [headShape]),        // draw order is yours, not the bone tree's
+  shape({ path: t => path().moveTo(...r.point('upper')(t)).lineTo(...r.point('lower')(t)).lineTo(...r.tip('lower')(t)),
+    stroke: '#f80', strokeWidth: 20, lineJoin: 'round', lineCap: 'round' }),
+  bonesView(r),                                     // debug: bones as lines
+])
+```
+
+- Bones: `{ parent, x, y, rotation, scale, length }`. A bone points along its own +x; `length` places its tip for IK
+  and skinning. Children sit in the parent's space, so a child at `x: 50` starts where a 50 px parent ends.
+- Reading the rig: `r.bone(name)` gives world `{ x, y, rotation, scale, skew }` props for a group placed in rig space
+  (exact, shear included); `r.local(name)` the final local props for groups nested like the bones; `r.point(name,
+  [lx, ly])`, `r.tip(name)`, `r.angle(name)`, `r.matrix(name)` and `r.param(name)` are Values.
+- `driver(from, map)`: inputs are param names or `bone.x`, `bone.y`, `bone.angle` (world, degrees) and
+  `bone.rotation` (final local). `map` gets the inputs in order, then t. A track as map is a set driven key:
+  `driver('head.angle', track([[-20, 30], [20, -30]]))`. Outside a rig, `driven(value, keys)` does the same.
+- Constraints, applied after the bones' own values: `ik({ bones: [parent, child], target, bend: 1 | -1, mix })` (two
+  bones, exact), `fabrik({ bones: [...chain], target, iterations, tolerance, mix })`, `aim({ bone, target, offset,
+  mix })`, `limit({ bone, min, max })`, and `pendulum({ bone, gravity, stiffness, damping, start })` for secondary
+  motion: the bone's tip swings around the pose its own rotation gives, lagging and overshooting as what it hangs
+  from moves. Bones need a `length` to swing. The swing is simulated from `start`, so any time can still be asked first. A target is `[x, y]` in rig space, a function of t, a driver, or
+  `{ bone, point }` to follow a point on another bone. `mix` blends from the pose before (0) to the solved one (1).
+- `layers([{ clip, mode, weight, mask }, ...])` mixes clips of Values by channel name (`'arm.rotation'`, a param
+  name). `'replace'` (default) mixes toward the clip by weight; `'add'` adds weight times the value, and channels
+  ending in `scale` multiply. `mask: ['arm']` limits a layer to that bone's channels. Pass it as
+  `rig({ animation })`: each bone prop is the base its layers start from.
+
+## Deformers (motlab.js/addons/deform)
+
+These return Values, so they plug into any prop: `shape({ path: warp(...) })`.
+
+- `keyform(input, [[-1, shapeA], [0, shapeB], [1, shapeC]])` blends shapes stored at key values of an input, like
+  Live2D keyforms. With several inputs, give one key value per input and every combination:
+  `keyform([turn, nod], [[[-1, -1], a], [[1, -1], b], [[-1, 1], c], [[1, 1], d]])`. Shapes are numbers, arrays,
+  paths with the same commands in the same order, or objects of these.
+- `blendShapes(base, [[smileShape, smileWeight], [openShape, openWeight]])` adds each target's difference from the
+  base by its weight.
+- `track(keys, { type: shapeType })` tweens paths point by point.
+- `lattice({ box: [x, y, w, h], columns, rows })` and `warp(shape, grid, points)`: a grid warp. `grid.rest` is the
+  resting points; `grid.map((x, y, u, v) => [x2, y2])` makes a moved copy; keyform those lists to animate the warp.
+- `skin(shape, r, { bones, bindAt, falloff })` bends a path drawn in rig space at the pose of time `bindAt` with
+  the rig's bones, weighting each point by its distance to each bone.
+- `gridMesh({ box, columns, rows, crop })` gives `{ points, uvs, triangles }` for a `mesh` node: a grid over `box`
+  (node px) showing the image px in `crop` (default: the same numbers as `box`). Its points are a plain list, so
+  `warp(m.points, grid, points)` and `skin(m.points, r, options)` bend it like a path.
+
+## Traced line art (motlab.js/addons/trace)
+
+`trace(pixels, { threshold, speck, close, tolerance, corner })` turns scanned or drawn line art into vector cels.
+`pixels` is RGBA `{ width, height, data }`, as `getImageData` gives. It returns:
+
+- `lines`: the ink as one filled path, in image px. Pale lines, such as blue construction lines, stay out when they
+  are lighter than `threshold` (0..1, default 0.5); specks and pinholes smaller than `speck` px are cleaned up.
+- `regions`: the closed areas between lines, `{ id, area, box, point, outside }`, numbered in reading order.
+  `regionAt(x, y)` gives the area under a point, or -1 on a line. `close` (px) seals small gaps in the lines first.
+- `fill(areas, { trap })`: one path over areas picked by id or by a point inside, grown `trap` px under the lines.
+- `node({ fills, paint, line, trap, ...groupProps })`: the coloured areas under the lines as a group. `fills` maps a
+  style to points or ids: `{ skin: [[310, 420]], hair: [[300, 120], [420, 150]] }`. Pass a cel palette as `paint`
+  and its line style as `line`, and the traced drawing recolours with the palette set in use.
+
+Trace once, outside time functions: it reads every pixel. Load the scan in the page, draw it on a canvas, read it
+with `getImageData`, then build the scene.
+
+## Simulations
+
+Anything that needs history (physics, collisions, input-driven state) runs as a simulation: fixed ticks from a known
+start, with snapshots, so `sim.at(t)` answers any t in any order by stepping from the nearest snapshot.
+
+```js
+const ball = simulate({
+  hz: 120,                                   // ticks per second
+  init: () => ({ y: 0, v: 0 }),              // plain data only: numbers, arrays, typed arrays, objects
+  step: (s, input, dt, tick) => {            // change s in place, or return a new state
+    s.v += dt * 980
+    s.y += dt * s.v
+    if (s.y > 300) { s.y = 300; s.v *= -0.7 }
+  },
+  input: inputTrack([[0, {}], [240, { kick: true }], [241, {}]]),   // [tick, input], held until the next
+})
+rect({ w: 20, h: 20, y: t => ball.at(t).y })    // mixed between ticks; treat the result as read-only
+```
+
+- Options: `start` (scene time of tick 0; the initial state shows before it), `snapshotEvery` (ticks, default hz / 2;
+  smaller makes backward scrubbing cheaper), `lerp` (custom mix, or `false` to show each tick until the next),
+  `params` (anything the steps read from outside, so the bake key changes with it).
+- `await prepare(sim, { until, store })` bakes the simulation once and reuses the bake while nothing that decides it
+  changed: the key hashes the engine VERSION, hz, the source of init, step and input, and params. `memoryStore()` is
+  the default store; any `{ get, set }` with async methods works.
+- `dmath` has `sin cos tan atan atan2 asin acos exp log log2 log10 pow sinh cosh tanh sqrt hypot`, built from + - * /
+  and sqrt, so they return the same bits on every engine. Math.sin and the rest differ between V8 and JavaScriptCore.
+  Use dmath (and `x * x`, not `x ** 2`) inside steps whose state must hash the same on every machine.
+
+## Physics (motlab.js/addons/physics)
+
+2D rigid bodies solved with XPBD. The state hashes the same on every engine.
+
+```js
+const world = physics({
+  hz: 60, substeps: 4, start: 1, gravity: [0, 980],
+  planes: [{ point: [0, 600], normal: [0, -1] }],                  // the floor; solid below the point
+  bodies: [
+    { id: 'ball', shape: circle(40), x: -500, y: 200, vx: 1600, vy: -500, density: 20 },
+    ...cards.map(c => ({ shape: box(40, 28), x: c.x, y: c.y })),
+  ],
+  joints: cards.map((_, i) => pin({ body: i + 1, hz: 3, angleHz: 2, breakAt: 30 })),
+})
+group({ ...world.body('ball') }, [ellipse({ x: -40, y: -40, w: 80, h: 80 })])
+instances({ base: rect({ w: 40, h: 28, anchor: [20, 14] }), data: world.instances(cardIds, { color: (i, t) => ... }) })
+```
+
+- Bodies: `{ id, shape: circle(r) | box(w, h), x, y, angle, vx, vy, spin, density, restitution, friction, damping,
+  group, fixed, kinematic }`. `fixed` never moves; `kinematic: t => [x, y, angle]` follows a path and pushes others;
+  bodies sharing a non-zero `group` pass through each other.
+- Joints: `pin({ body, at, local, hz, angleHz, breakAt })` springs a body (or its `local: [x, y]` anchor) to a world
+  point (rigid without hz) and lets go for good past `breakAt` px; `link({ a, b, localA, localB, length, hz })` keeps
+  two bodies or anchor points apart.
+- Reading: `world.at(t)` is the state (`x`, `y`, `c`, `s` cosine and sine of the angle, `vx`, `vy`, `w`, `broken` per
+  joint); `world.body(ref)` gives group props; `world.instances(refs, { scale, opacity, color })` gives instances
+  data; `world.hash(tick)` hashes the exact state; `world.sim` is the simulation for `prepare`.
+- `simParticles({ base, rate, bursts, life, origin, speed, angle, gravity, drag, restitution, friction, planes, world,
+  ... })`: particles that bounce off planes and off a world's bodies, as one instances node. The same birth options
+  as the analytic particles addon.
+
+## State machines (motlab.js/addons/machine)
+
+```js
+const hero = machine({
+  initial: 'idle', hz: 60, input: inputTrack([...]), fade: 0.15,
+  states: {
+    idle: { on: { walk: 'walk', jump: 'jump' } },          // a truthy input field moves to that state
+    walk: { on: { stop: 'idle' }, when: [[(input, { time }) => time > 3, 'idle']] },
+    jump: { after: 0.6, to: 'walk', fade: 0.05 },
+  },
+})
+hero.state(t)        // 'walk'
+hero.log(t)          // [{ at, from, to }, ...]: drawing a frame only searches this
+const clip = hero.blend({ idle: idleClip, walk: walkClip, jump: jumpClip })   // each from its entry, crossfaded
+rig({ bones, animation: layers([{ clip }]) })
+```
+
+- `blendTree(speed, [[0, idle], [1, walk], [3, run]])` mixes clips by one param, or by two with a full grid of keys.
+
+## Audio (motlab.js/addons/audio)
+
+Analyse the music once, then drive anything from it. The analysis is plain data, so drawing stays a pure function
+of time.
+
+```js
+const sound = await decodeAudio('./music.mp3')                 // browser: mono samples plus the AudioBuffer
+const music = analyze(sound.samples, { sampleRate: sound.sampleRate, fps: 30 })
+music.tempo        // 120.2
+music.beats        // [0.017, 0.505, 1.004, ...] seconds
+music.bars         // a guess at bar starts, four beats a bar
+const beat = pulse(music.beats, { attack: 0.02, decay: 0.12 })  // 1 on each beat, falling away
+const bass = levels(music).band('low')                          // 0..1 per frame; also 'mid', 'high', and rms
+scene({ ..., markers: beatMarkers(music), assets: { audio: { music: './music.mp3' } },
+  root: rect({ scale: t => 1 + 0.3 * beat(t), opacity: t => 0.5 + 0.5 * bass(t), ... }) })
+```
+
+- `analyze(samples, { sampleRate, fps, bands, bpm, minBpm, maxBpm, tightness })`: `bands` are `{ name: [lowHz,
+  highHz] }`; `bpm` (default 120) is the tempo to prefer when the music reads equally well at half or double speed.
+- `beatClock(music.beats)(t)` gives `{ index, phase }` for motion that loops once a beat.
+- With a cloner, put `timeOffset` before a `transform` that reads `pulse`: each beat then runs across the copies.
+
+## Footage and edits (motlab.js/addons/media, motlab.js/addons/edit)
+
+```js
+const cut = edit({
+  fps: 30,
+  media: { shot: { duration: 6 } },                             // optional: refuses ranges past the media's end
+  tracks: [cuts('shot', [[2, 2.6], [0.5, 1.3], [4, 4.6]])],     // source [in, out] seconds, back to back
+})
+const tighter = slip(roll(cut, { item: 0, by: 3 }), { item: 2, by: 6 })   // by is in frames
+scene({ duration: tighter.duration, assets: { videos: { shot: './shot.mp4' } }, root: footage(tighter, { scale: 1.5 }) })
+```
+
+- Tracks hold `clip({ media, in, duration, name })` and `gap(duration)` in seconds; the edit rounds them to whole
+  frames. `edit.at(t, track)` gives `{ media, source, item, start, local }`, or null in a gap.
+- Operations return a new edit: `split({ at })`, `ripple({ item, edge: 'in' | 'out', by })` (the track gets longer or
+  shorter), `roll({ item, by })` (moves the cut after `item`), `slip({ item, by })` (other footage, same place),
+  `slide({ item, by })` (moves the clip, its neighbours absorb it).
+- `footage(edit, { track, ...props })` is a video node that follows a track. Several tracks: one footage node each,
+  the top track last.
+- `toOTIO(edit, { urls })` and `fromOTIO(json)` read and write OpenTimelineIO JSON, for editors.
+- `demux(bytes)` reads an MP4's tracks and samples (plain or fragmented); `await openVideo(url)` decodes exact frames
+  outside a scene: `video.frame(video.frameIndexAt(t))`.
+
+## Games (motlab.js/addons/game, motlab.js/addons/input)
+
+A game is a simulation whose input is recorded while someone plays. The recording then replays the round exactly,
+renders it to video with a different camera, and scrubs backwards.
+
+```js
+const rules = {
+  init: () => ({ x: 0, y: 0, vy: 0, score: 0 }),
+  step: (s, { held, pressed, released }, { dt, tick, emit }) => {      // change s in place; plain data only
+    if (held.right) s.x += 300 * dt
+    if (pressed.jump) { s.vy = -800; emit('jump', { x: s.x }) }       // events for sounds and effects
+    s.vy += 2000 * dt
+    s.y = Math.min(0, s.y + s.vy * dt)
+  },
+}
+
+// Live: read devices, record each tick at its real time, play with the player.
+const pad = controls({ jump: ['Space', 'KeyW', 'pad:0'], right: ['ArrowRight', 'KeyD', 'pad:axis0+'] })
+let origin = performance.now()
+const record = recorder(tick => pad.readAt(origin + tick * 1000 / 60, origin + (tick - 1) * 1000 / 60))
+const live = game({ ...rules, input: record, hz: 60 })
+const run = player(t => draw(liveScene.evaluate(t)), { duration: 30, loop: false,
+  cues: (from, to) => live.events(from, to), onCue: e => playSound(sounds[e.name]) })
+origin = performance.now(); run.play()
+
+// Later: the same round from the recording alone, with any camera, any frame, in any order.
+const saved = record.toJSON()                                   // { hz, entries } to keep
+const replay = game({ ...rules, input: fromRecording(saved), hz: 60 })
+```
+
+- A step sees `held` (actions down this tick), `pressed` and `released` (changes since the tick before) and a context
+  with `tick`, `t`, `dt` and `emit(name, data)`. `game.at(t)` is the state (mixed between ticks with `lerp`),
+  `game.events(from, to)` the events emitted in between, `game.sim` the simulation for `prepare`.
+- Bindings: KeyboardEvent codes (`'Space'`, `'ArrowLeft'`), `'pointer'`, `'pad:0'` (gamepad button), `'pad:axis0+'`
+  or `'pad:axis0-'` (an axis past half way) and `'pad:axis0'` (the value). Only active actions appear in the input.
+- `controls().readAt(time, since)` answers from the event log, so slow frames lose no presses and a tap shorter than a
+  tick still counts. Gamepads have no events and are read as they are.
+- The recorder reads each tick once, the first time the game steps it; every later read of that tick, a seek
+  included, returns the recorded value. That is what makes a live session a pure function of its recording.
+- `player(render, { duration: Infinity, loop: false })` runs an open-ended live game; `cues` and `onCue` fire for
+  what forward playback passes (scene.markers.between works too), never on seeks.
+
+## Adapters (motlab.js/adapters/*)
+
+Adapters join motlab.js with libraries you install yourself: Rapier, Lottie, Rive, three.js and PixiJS. They are
+optional peer dependencies, and every adapter takes the library as an argument instead of importing it, so your code
+and the adapter share one copy. In a page without a bundler, map the package names with an import map.
+
+```js
+import RAPIER from '@dimforge/rapier2d-deterministic-compat'
+import { rapier } from 'motlab.js/adapters/rapier'
+
+await RAPIER.init()
+const world = rapier(RAPIER, {
+  build(w, R) {                                       // build in px; lengthUnit (default 100) is px per metre
+    w.createCollider(R.ColliderDesc.cuboid(400, 10).setTranslation(400, 500))
+    const ball = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(400, 0))
+    w.createCollider(R.ColliderDesc.ball(20), ball)
+    return { ball }                                   // the bodies to follow, by name
+  },
+  before({ bodies, tick, t }) {},                     // ahead of every step: kinematic targets, forces
+})
+group({ ...world.body('ball') }, [ellipse({ w: 40, h: 40, anchor: [20, 20] })])
+```
+
+- `rapier(RAPIER, { build, before, input, gravity, lengthUnit, hz, start, snapshotEvery, params })` is a simulation
+  like `physics()`: `at(t)`, `body(name)`, `instances(names, style)`, `index`, `names`, `hash(tick)`, `sim` and
+  `dispose()` (alias `free()`). Any time, in any order, steps from the nearest Rapier snapshot. Use a `-deterministic`
+  build for the same numbers on every machine; the `-compat` builds carry their WebAssembly inline and run in Node too.
+- `lottie(lottieWeb, { data })` loads a parsed Lottie JSON with lottie-web's canvas renderer and returns
+  `{ duration, frameRate, size, node, dispose }`. `node({ x, y, w, h, time, loop, ... })` is a layer that seeks the
+  animation to the frame for its time; without loop the last frame holds.
+- `rive(Rive, { src, wasm, artboard, animation, stateMachine, inputs, hz })` loads a .riv file's bytes with
+  `@rive-app/canvas-advanced` and returns `{ size, node, dispose }`. A linear animation is posed by setting its time. A
+  state machine steps forward at hz (default 60) from its start, so drawing an earlier time starts it over; `inputs`
+  drive its inputs by name, and a trigger fires when its Value turns true. `node({ w, h, fit, alignment, time, ... })`.
+  Images and fonts inside the file are decoded before `rive()` resolves, so keep assets in the file. Rive sees a
+  clock that stands still, so nothing in it can run on the real clock. `wasm` is where `rive.wasm` is served.
+- `threeLayer({ w, h, renderer, scene, camera, update, ... })` draws a three.js scene as a layer at (0, 0, w, h).
+  `update(t)` must pose everything from t, such as `mixer.setTime(t)` for glTF clips. Make the WebGLRenderer with
+  `alpha: true`, and make every mesh, material and texture before the layer: three.js names new things with
+  `Math.random()`, which throws while a frame is drawn.
+- `pixiLayer({ w, h, renderer, stage, update, ... })` does the same for a PixiJS stage. Make the renderer with
+  `autoDetectRenderer({ preference: 'webgl', backgroundAlpha: 0 })` and leave Pixi's ticker out.
+- `threeTexture(THREE, scene, { scale, renderer })` and `pixiTexture(PIXI, scene, options)` go the other way: a motlab
+  scene as a texture. Call `at(t)` before the library renders, `await prepare(t)` first for footage, and `dispose()`
+  when done.
+- `canvasLayer({ w, h, time, render })` and `sceneCanvas(scene, options)` (with `dispose()`) from
+  `motlab.js/adapters/canvas` are the building blocks, for any other library that draws onto a canvas of its own.
+- Layers from adapters are draw nodes: Canvas 2D and WebGL2 draw them, SVG does not.
+
+## Timeline
+
+```js
+const story = timeline()
+  .add(logo, { at: 0, dur: 1, hold: 'after' })
+  .add(title, { at: '<0.3', dur: 0.8, hold: 'after' })   // 0.3 s after the previous item starts
+  .label('cards', '+=0.2')                                // 0.2 s after the timeline's current end
+  .each([cardA, cardB, cardC], { at: 'cards', dur: 1, stagger: 0.12, from: 'start', hold: 'after' })
+```
+
+- Each child sees local time `(t - at) * speed`, so an animation written from 0 can be placed anywhere. Everything
+  inside the child, including the nodes a component builds, gets that local time.
+- A child is drawn only during `[at, at + dur)`: not before `at`, not after the end. Use `hold: 'after'` to keep its
+  last frame on screen afterwards, `'before'` to show its first frame earlier, or `'both'`. Forgetting
+  `hold: 'after'` makes things vanish.
+- `dur` is how long the item is shown; it never stretches the animation (use `speed` for that). It may run past the
+  scene's end.
+- Positions: seconds, `'<'` (start of the previous item), `'>'` (its end), `'<0.3'`, `'>-0.2'`, `'+=0.4'`, `'-=0.2'`
+  (from the timeline's current end), a label, `'label+=0.2'`. Without `at`, an item goes at the current end. Labels
+  take the same positions, so `.label('pills', 2)` puts a label at 2 s.
+- `dur` may be left out, in `add` and in `each`, only for children with their own duration: another timeline, or a
+  component instance whose component sets `duration`. Plain nodes need `dur`.
+- `each` options: `stagger` is the gap in seconds between neighbours, and `from` is `'start'` (default), `'end'`,
+  `'center'` or an index to start the wave from. Afterwards `'<'` and `'>'` refer to the whole group.
+- Things that run for the whole scene, such as a background or a starfield, need no timeline item: put them in a
+  group next to the timeline, as in `root: group({}, [stars, story])`.
+- `stagger(i, { each, from, n })` gives the delay for item i, for your own Values. `from: 'end'` and `'center'` need
+  `n`, the number of items.
+
+## Components
+
+```js
+const badge = component({
+  name: 'badge',
+  params: { label: 'New', color: '#ff5a1f' },
+  duration: 1,
+  build: p => group({ scale: spring({ duration: 0.6, bounce: 0.4 }), anchor: [80, 30] }, [
+    rect({ id: 'bg', w: 160, h: 60, radius: 30, fill: p.color }),
+    text({ id: 'label', text: p.label, x: 80, y: 30, align: 'center', baseline: 'middle', fill: '#fff' }),
+  ]),
+})
+const a = badge({ id: 'b1', label: 'Fast', x: 200, y: 100 })   // ids inside become 'b1/bg', 'b1/label'
+const dark = badge.variant({ color: '#111' })                   // a variant keeps only its changes
+```
+
+Each instance needs an `id`, takes its params plus the common and layer node props, and rejects unknown names.
+
+## Scene
+
+```js
+const s = scene({
+  duration: 4,                  // seconds
+  size: [1920, 1080],           // logical px
+  background: '#101114',
+  assets: { fonts: [{ family: 'Inter', src: './Inter.woff2', weight: '100 900' }], images: { logo: './logo.svg' },
+    videos: { shot: './shot.mp4' }, audio: { music: './music.mp3' } },   // audio is for players and exporters
+  markers: [{ at: 2, name: 'impact', kind: 'cue' }],
+  root: story,
+})
+s.evaluate(1.5)                                  // display list: plain data, any t, any order
+s.evaluate(1.5, { overrides: { 'title.y': 300 } })
+s.frameCount(30)                                 // Math.round(duration * fps)
+s.frameTime(45, 30)                              // 1.5
+s.markers.state('impact', t)                     // false before 2 s, true after; safe in Values
+s.markers.list                                   // your markers plus every timeline label
+```
+
+## Checking and drawing
+
+```js
+const result = verify(s, { fps: 30 })   // { ok, frames, mismatches, diffs: [{ t, id, prop, first, second }] }
+
+const draw = canvas2d(document.querySelector('canvas'), { scale: 1 })
+await draw.load(s)                      // sizes the canvas, loads fonts and images; a missing one throws
+draw(s.evaluate(t))
+const pixels = await verifyPixels(s, { fps: 30 })   // browser only: compares pixels in order and shuffled
+```
+
+- Footage decodes ahead of drawing: before drawing a list with video items, `await draw.prepare(list)`. toPNG,
+  toPNGSequence, toSpriteSheet and verifyPixels do this for you. Call `draw.dispose()` when tearing down a renderer
+  to release video decoders, Blob URLs and WebGL2 resources.
+- `svg(svgElement)` is a renderer with the same `load`, `prepare` and call shape that draws SVG elements; `.toString()` gives the
+  markup. Draw nodes throw there.
+- `webgl2(canvas, { scale })` has the same `load`, `prepare` and call shape and draws on the GPU: images, footage,
+  layers in every blend mode, mattes, effects, transitions (including GLSL ones), meshes and instances. Shapes and
+  text are rasterized by Canvas 2D on the CPU, so frames repeat exactly, and only the area each run covers is
+  uploaded. Use it for heavy effects and for thousands of instances, which it draws in one call per item. Its own
+  `verifyPixels(s, { fps })` and
+  `toPNG(s, t, { scale })` read pixels back from the GPU.
+- Canvas 2D and SVG draw effects and the built-in transitions too, as close matches. GLSL transitions throw there.
+- `await toPNG(s, t, { scale })` gives one frame as a PNG Blob; `for await (const { frame, t, png } of
+  toPNGSequence(s, { from, to, fps, scale }))` gives a range one frame at a time.
+- `await toSpriteSheet(s, { from, to, fps: 24, columns, scale, padding, tags })` gives `{ png, json }`: one image plus
+  Aseprite-style JSON that `aseprite()` and game engines read. Frames that draw the same display list share a cell,
+  and a held run becomes one longer frame, so a cycle on twos needs half the cells. `planSpriteSheet` returns the
+  layout and JSON without drawing.
+
+## Playing and animating the page
+
+- `player(t => draw(s.evaluate(t)), { duration: s.duration, loop: true, audio })` gives `play()`, `pause()`, `toggle()`,
+  `seek(t)`, `destroy()`, `time` and `playing`. `render` may return a Promise (for `draw.prepare(list)`). It draws
+  t = 0 at once. The player is the only place that may use `requestAnimationFrame`, because it moves t from outside the
+  scene. `audio` (an AudioBuffer, such as `(await decodeAudio(url)).buffer`) plays in step with t.
+- `bind(element, { x, y, rotation, scale, opacity, text, style: { 'background-color': ... }, attr: { r: ... } })`
+  returns `(t) => void` that applies the same Values to an HTML or SVG element, writing only what changed. Play it with
+  `player(bind(el, props), { duration })`, or call several binds from one player.
+
+## Complete example
+
+```js
+import { scene, timeline, group, rect, text, track, ease, spring, wiggle, rand } from 'motlab.js'
+
+const W = 1280
+const H = 720
+
+const title = text({
+  id: 'title', text: 'Hello', x: W / 2, y: track([[0, 380], [0.8, 340, ease.outCubic]]),
+  opacity: track([[0, 0], [0.4, 1]]), font: '800 96px sans-serif', align: 'center', baseline: 'middle', fill: '#fff',
+})
+
+const dots = group({}, Array.from({ length: 40 }, (_, i) => rect({
+  id: `dot-${i}`, w: 8, h: 8, anchor: [4, 4],
+  x: rand.range(0, W, 'dots', i, 'x'),
+  y: t => rand.range(0, H, 'dots', i, 'y') + 20 * Math.sin(t * 2 + i),
+  fill: rand.pick(['#ff5a1f', '#ffd166'], 'dots', i, 'color'),
+})))
+
+const pop = spring({ duration: 0.8, bounce: 0.4 })
+const box = rect({ id: 'box', w: 200, h: 200, radius: 24, anchor: [100, 100], x: W / 2, y: 540,
+  scale: pop, rotation: wiggle({ freq: 1, amp: 4, seed: 'box' }), fill: '#ff5a1f' })
+
+export const hello = scene({
+  duration: 3, size: [W, H], background: '#101114',
+  root: timeline()
+    .add(dots, { at: 0, dur: 3 })
+    .add(title, { at: 0.2, dur: 0.8, hold: 'after' })
+    .add(box, { at: '>', dur: pop.duration, hold: 'after' }),
+})
+```
+
+## Common mistakes
+
+- Things disappear after their timeline item ends: add `hold: 'after'`.
+- `Math.random()` in a scene throws: use `rand(seed, index)`.
+- Expecting the ease on the first key to do something: it shapes the segment that ends at its key, so the first key's
+  ease is unused.
+- Passing radians to `rotation`: node rotation is degrees. Only `path().arc` and `ellipse` use radians.
+- Dots in ids: `id: 'card.1'` is rejected because overrides use `id.prop`. Use `card-1`.
+- Forgetting that a spring runs 0 to 1: scale it to the range you need.
+- Using a Value's time as scene time inside a timeline: children get local time from their item start.
+- A font family that is neither generic nor in `assets.fonts` throws: declare it, or use `sans-serif`.
+- Expecting a matte node to show: it only cuts the group. Add it to the tree as well if it should be seen.
+- An xsheet column that starts with `.`: there is nothing to hold yet. Start with a drawing or `-`.
+- Giving camera children depth with anything but `z`: the camera reads each child's own `z` prop. Wrap a layer in
+  `plane(z, [...])` to keep it at its drawn size.
+- Reusing one Float32Array in an `instances` data function: return a new one each call.
+- Reading the cloner's t in a `transform` value: values get the copy's own time, which `timeOffset` shifts. That is
+  what turns one track into a wave.
+- Nesting bone groups and also using `r.bone()`: `bone()` is already the world transform, so place those groups side
+  by side in rig space. Use `r.local()` only when the groups nest like the bones.
+- A driver that reads a value which depends on itself, such as a bone's rotation from its own child's angle: the rig
+  throws with the loop when built.
+- Blending paths with different commands in keyforms or blend shapes: draw every key shape with the same commands
+  in the same order.
+- Keeping state in a closure inside a simulation step: put everything that changes in the state, or snapshots and
+  seeking go wrong.
+- Mutating what `sim.at(t)` returns: it may be shared with the next call. Copy it first if you need to change it.
+- An input field that stays true in an inputTrack: it keeps firing `on` each tick. Write a press as one tick.
+- Drawing a list with footage without `await draw.prepare(list)`: drawing is synchronous and throws for a frame that
+  has not been decoded.
+- Reading `Math.random` or the clock in a game step: use `rand(seed, tick)`, and take time from the context.
+- Sampling input when frames render instead of with `readAt` at each tick's time: a slow frame then drops presses.
+- Expecting `assets.audio` to be analysed for you: call `analyze` yourself; the scene only records the file so players
+  and exporters can play or mix it.
+- Putting `satsuei()` in the effects list without spreading it: it returns a list. Write `effects: [...satsuei()]`.
+- A transition between two small cards without `box`: it then plays across the whole frame. Give the cards' area.
+- A `{ glsl }` transition drawn with Canvas 2D or SVG: it throws. Draw that scene with `webgl2`.
+- Mesh `uvs` in node px: they are image px. `gridMesh` takes a separate `crop` for that reason.
+- Calling `trace` inside a time function: it reads the whole image. Trace once and reuse the result.
+- A fill point that lands on a line: `trace` throws. Pick a point well inside the area, or pass the area's id.
+- Creating three.js objects inside a threeLayer's update: three.js names them with `Math.random()`, which throws.
+  Make them once, before the layer, and only move them in update.
+- Driving a Pixi stage with its ticker, or a three.js clip with `mixer.update(delta)`: set state from t instead,
+  with `mixer.setTime(t)` for clips.
+- Using a Rapier build without `-deterministic` and expecting other machines to match.
+- Expecting a Rive state machine to seek like a clip: an earlier time replays it from the start, so long state
+  machine shots scrubbed backwards cost more.
