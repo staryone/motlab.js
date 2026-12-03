@@ -3,7 +3,7 @@
 Changes are grouped as Added, Changed, Deprecated, Removed, Fixed and Experimental, and each release lists its date.
 What counts as stable is set out in [docs/stability.md](docs/stability.md).
 
-## Unreleased
+## 0.2.0 - 2026-12-03
 
 ### Added
 
