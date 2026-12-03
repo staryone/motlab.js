@@ -53,37 +53,96 @@ export function vcam({ x = 0, y = 0, position, zoom = 1, rotation = 0, dolly = 0
   }
 }
 
+const DEG = Math.PI / 180
+
 /**
- * Mixes two views. Zoom mixes on a log scale, so zooming 1 to 4 passes 2 halfway, as the eye expects.
+ * Turns (x, y) by `degrees`, clockwise on screen.
+ * @param {number} x @param {number} y @param {number} degrees
+ * @returns {[number, number]}
+ */
+function turn(x, y, degrees) {
+  if (degrees === 0) return [x, y]
+  const c = Math.cos(degrees * DEG)
+  const s = Math.sin(degrees * DEG)
+  return [c * x - s * y, s * x + c * y]
+}
+
+/**
+ * The long jump between two views on van Wijk and Nuij's path ("Smooth and efficient zooming and panning", 2003),
+ * the one d3.interpolateZoom and Mapbox's flyTo use: the view pulls out while it travels and pushes in at the end, at
+ * an even pace for the eye. Views are a centre and a width in world px, the frame's width over zoom.
+ * @param {View} a @param {View} b @param {number} k @param {number} rho How far it pulls out; sqrt(2) is the usual.
+ * @param {number} width The frame's width in px.
+ * @returns {[number, number, number]} x, y and zoom.
+ */
+function flight(a, b, k, rho, width) {
+  const w0 = width / a.zoom
+  const w1 = width / b.zoom
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const d2 = dx * dx + dy * dy
+  if (d2 < 1e-12) return [a.x, a.y, a.zoom * (b.zoom / a.zoom) ** k]
+  const d1 = Math.sqrt(d2)
+  const r2 = rho * rho
+  const b0 = (w1 * w1 - w0 * w0 + r2 * r2 * d2) / (2 * w0 * r2 * d1)
+  const b1 = (w1 * w1 - w0 * w0 - r2 * r2 * d2) / (2 * w1 * r2 * d1)
+  const r0 = Math.log(Math.sqrt(b0 * b0 + 1) - b0)
+  const r1 = Math.log(Math.sqrt(b1 * b1 + 1) - b1)
+  const r = r0 + k * (r1 - r0)
+  const u = (w0 / (r2 * d1)) * (Math.cosh(r0) * Math.tanh(r) - Math.sinh(r0))
+  return [a.x + u * dx, a.y + u * dy, (a.zoom * Math.cosh(r)) / Math.cosh(r0)]
+}
+
+/**
+ * Mixes two views. Zoom mixes on a log scale, so zooming 1 to 4 passes 2 halfway, as the eye expects, and the point
+ * the closer view looks at travels to the middle of the frame along a straight line on screen, even while the frame
+ * rolls, so a push in on a point off centre goes straight to it instead of swinging out first. `fly` takes the long
+ * jump instead, pulling out on the way (see flight); `path: 'linear'` mixes x and y straight in the world.
  * @param {View} a @param {View} b @param {number} k
+ * @param {{ path?: 'straight' | 'linear' | 'fly', rho?: number, width?: number }} [options] rho (default sqrt(2)) and
+ *   width (default 1920, the frame's width in px) shape the fly path.
  * @returns {View}
  */
-export function mixViews(a, b, k) {
+export function mixViews(a, b, k, { path = 'straight', rho = Math.SQRT2, width = 1920 } = {}) {
   if (!(a.zoom > 0 && b.zoom > 0)) throw new RangeError(`mixViews: zoom must be above 0, got ${a.zoom} and ${b.zoom}`)
-  return {
-    x: lerp(a.x, b.x, k),
-    y: lerp(a.y, b.y, k),
-    zoom: Math.exp(lerp(Math.log(a.zoom), Math.log(b.zoom), k)),
+  const rest = {
     rotation: lerp(a.rotation, b.rotation, k),
     dolly: lerp(a.dolly, b.dolly, k),
     ox: lerp(a.ox, b.ox, k),
     oy: lerp(a.oy, b.oy, k),
   }
+  if (path === 'fly') {
+    if (!(rho > 0) || !(width > 0)) throw new RangeError('mixViews: fly needs rho and width above 0')
+    const [x, y, zoom] = flight(a, b, k, rho, width)
+    return { x, y, zoom, ...rest }
+  }
+  const zoom = Math.exp(lerp(Math.log(a.zoom), Math.log(b.zoom), k))
+  if (path === 'linear') return { x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k), zoom, ...rest }
+  if (path !== 'straight') throw new RangeError(`mixViews: path must be 'straight', 'linear' or 'fly', got ${path}`)
+  // P is the view that is closer in. Where its centre shows in the other view, Q, it slides to the middle in a line.
+  const [p, q, left] = b.zoom >= a.zoom ? [b, a, 1 - k] : [a, b, k]
+  const [sx, sy] = turn((p.x - q.x) * q.zoom, (p.y - q.y) * q.zoom, -q.rotation)
+  const [dx, dy] = turn((sx * left) / zoom, (sy * left) / zoom, rest.rotation)
+  return { x: p.x - dx, y: p.y - dy, zoom, ...rest }
 }
 
 /**
  * Cuts and blends between views, like a Cinemachine brain. Each shot takes over at `at`; with `blend` seconds it
- * eases from whatever was showing, both views moving meanwhile, and with none it cuts.
- * @param {ReadonlyArray<{ at: number, view: Value<Partial<View>>, blend?: number, ease?: Ease }>} list Times in
- *   seconds, in order. The first shot also shows before its time.
+ * eases from whatever was showing, both views moving meanwhile, and with none it cuts. A blend pushes in straight
+ * (see mixViews), or with `fly` takes the long jump that pulls out on the way: true, or a number for how far (sqrt(2)
+ * by default, 2 pulls out further).
+ * @param {ReadonlyArray<{ at: number, view: Value<Partial<View>>, blend?: number, ease?: Ease, fly?: boolean | number,
+ *   path?: 'straight' | 'linear' }>} list Times in seconds, in order. The first shot also shows before its time.
+ * @param {{ width?: number }} [options] The frame's width in px (default 1920), which fly judges a jump's length by.
  * @returns {(t: number) => View}
  */
-export function shots(list) {
+export function shots(list, { width = 1920 } = {}) {
   if (!Array.isArray(list) || list.length === 0) throw new TypeError('shots: give a list of { at, view } with at least one shot')
   list.forEach((shot, i) => {
     if (!Number.isFinite(shot.at)) throw new TypeError(`shots: shot ${i} needs a time "at" in seconds`)
     if (i > 0 && shot.at < list[i - 1].at) throw new RangeError(`shots: shot ${i} starts before shot ${i - 1}; list them in order`)
     if (!(shot.blend === undefined || shot.blend >= 0)) throw new RangeError(`shots: shot ${i} has a negative blend`)
+    if (!(shot.fly === undefined || typeof shot.fly === 'boolean' || shot.fly > 0)) throw new RangeError(`shots: shot ${i} has fly ${shot.fly}; give true or a number above 0`)
   })
   /** @param {number} i @param {number} t @returns {View} */
   const viewAt = (i, t) => {
@@ -92,7 +151,8 @@ export function shots(list) {
     const blend = shot.blend ?? 0
     if (i === 0 || blend === 0 || t >= shot.at + blend) return own
     const k = (shot.ease ?? easing.inOutCubic)((t - shot.at) / blend)
-    return mixViews(viewAt(i - 1, t), own, k)
+    const fly = shot.fly === true ? Math.SQRT2 : shot.fly || 0
+    return mixViews(viewAt(i - 1, t), own, k, fly ? { path: 'fly', rho: fly, width } : { path: shot.path ?? 'straight' })
   }
   return t => {
     let i = 0
@@ -260,6 +320,60 @@ export function punch(hits, { duration = 0.35, freq = 3 } = {}) {
       sum += hit.amount * left * left * Math.cos(2 * Math.PI * freq * age)
     }
     return sum
+  }
+}
+
+/**
+ * Where a point of the world at depth z shows in the frame, for a label drawn at its own size beside something the
+ * camera moves past or zooms in on. The same sums camera() places its planes with.
+ * @param {Value<Partial<View>>} view
+ * @param {Value<readonly [number, number]>} point In world px, as the children of camera() are drawn.
+ * @param {{ size: readonly [number, number], focal?: number, z?: Value<number> }} options
+ * @returns {(t: number) => [number, number]} Frame px.
+ */
+export function project(view, point, { size, focal = 1000, z = 0 }) {
+  if (!Array.isArray(size) || !(size[0] > 0) || !(size[1] > 0)) throw new TypeError('project: size must be [width, height] of the frame')
+  return t => {
+    const v = full(at(view, t))
+    const [x, y] = at(point, t)
+    const k = (v.zoom * focal) / (focal - v.dolly - (at(z, t) ?? 0))
+    const [rx, ry] = turn((x - v.x) * k, (y - v.y) * k, -v.rotation)
+    return [size[0] / 2 + v.ox + rx, size[1] / 2 + v.oy + ry]
+  }
+}
+
+/**
+ * How fast the picture moves at t, in frame px per second: the fastest of the frame's corners, for a layer at depth
+ * z. Motion blur with samples: 'auto' needs none of this; it is for code that adapts to camera speed by itself, such
+ * as speed lines or a blur only on fast moves.
+ * @param {Value<Partial<View>>} view
+ * @param {{ size: readonly [number, number], focal?: number, z?: number }} options
+ * @returns {(t: number) => number}
+ */
+export function cameraSpeed(view, { size, focal = 1000, z = 0 }) {
+  if (!Array.isArray(size) || !(size[0] > 0) || !(size[1] > 0)) throw new TypeError('cameraSpeed: size must be [width, height] of the frame')
+  const h = 1 / 480
+  /**
+   * The world point under frame px (fx, fy) at t.
+   * @param {number} t @param {number} fx @param {number} fy
+   * @returns {[number, number]}
+   */
+  const under = (t, fx, fy) => {
+    const v = full(at(view, t))
+    const k = (v.zoom * focal) / (focal - v.dolly - z)
+    const [wx, wy] = turn(fx - size[0] / 2 - v.ox, fy - size[1] / 2 - v.oy, v.rotation)
+    return [v.x + wx / k, v.y + wy / k]
+  }
+  const corners = [[0, 0], [size[0], 0], [0, size[1]], [size[0], size[1]]]
+  return t => {
+    let most = 0
+    for (const [fx, fy] of corners) {
+      const point = under(t, fx, fy)
+      const [x0, y0] = project(view, point, { size, focal, z })(t - h)
+      const [x1, y1] = project(view, point, { size, focal, z })(t + h)
+      most = Math.max(most, Math.hypot(x1 - x0, y1 - y0) / (2 * h))
+    }
+    return most
   }
 }
 

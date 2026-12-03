@@ -291,5 +291,37 @@ function expandRadii(r) {
   throw new RangeError(`roundRect: radii must have 1 to 4 values, got ${r.length}`)
 }
 
+/**
+ * The bounds of a path's points and control points, which hold the whole curve.
+ * @param {Path} path
+ * @returns {[number, number, number, number] | null}
+ */
+export function pathBounds(path) {
+  let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
+  const add = (/** @type {number} */ x, /** @type {number} */ y) => {
+    x0 = Math.min(x0, x)
+    y0 = Math.min(y0, y)
+    x1 = Math.max(x1, x)
+    y1 = Math.max(y1, y)
+  }
+  const round = (/** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ r) => {
+    add(x - r, y - r)
+    add(x + r, y + r)
+  }
+  path.replay({
+    moveTo: add,
+    lineTo: add,
+    bezierCurveTo: (ax, ay, bx, by, x, y) => (add(ax, ay), add(bx, by), add(x, y)),
+    quadraticCurveTo: (ax, ay, x, y) => (add(ax, ay), add(x, y)),
+    arc: (x, y, r) => round(x, y, r),
+    arcTo: (ax, ay, bx, by) => (add(ax, ay), add(bx, by)),
+    ellipse: (x, y, rx, ry) => round(x, y, Math.max(rx, ry)),
+    rect: (x, y, w, h) => (add(x, y), add(x + w, y + h)),
+    roundRect: (x, y, w, h) => (add(x, y), add(x + w, y + h)),
+    closePath: () => {},
+  })
+  return x0 <= x1 ? [x0, y0, x1, y1] : null
+}
+
 /** Starts an empty path. */
 export const path = () => new Path()

@@ -1,4 +1,5 @@
 import { Path, MOVE, LINE, CUBIC, QUAD, ARC, ARC_TO, ELLIPSE, RECT, ROUND_RECT, CLOSE, ARGS } from '../core/path.js'
+import { noise } from '../core/noise.js'
 
 // Paths are walked as lines and cubic Béziers, for measuring and for toCurves; arcs become cubic pieces of at most a
 // quarter turn, which stay within 0.03% of a true circle.
@@ -593,4 +594,172 @@ export function parse(d) {
     }
   }
   return p
+}
+
+/**
+ * A smooth curve through points, as cubics: centripetal Catmull-Rom (Yuksel and others, 2011), which never loops or
+ * cusps between close points the way the uniform kind can.
+ * @param {ReadonlyArray<readonly number[]>} points
+ */
+function throughPoints(points) {
+  const out = new Path()
+  const p = points.map(q => [q[0], q[1]])
+  if (p.length === 0) return out
+  out.moveTo(p[0][0], p[0][1])
+  if (p.length === 1) return out
+  for (let i = 0; i < p.length - 1; i++) {
+    const p0 = p[Math.max(0, i - 1)]
+    const p1 = p[i]
+    const p2 = p[i + 1]
+    const p3 = p[Math.min(p.length - 1, i + 2)]
+    const d1 = Math.max(1e-6, Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) ** 0.5)
+    const d2 = Math.max(1e-6, Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) ** 0.5)
+    const d3 = Math.max(1e-6, Math.hypot(p3[0] - p2[0], p3[1] - p2[1]) ** 0.5)
+    // At the ends the missing neighbour repeats the end point, which leaves that side straight.
+    const c1 = i === 0
+      ? [p1[0] + (p2[0] - p1[0]) / 3, p1[1] + (p2[1] - p1[1]) / 3]
+      : [0, 1].map(k => (d1 * d1 * p2[k] - d2 * d2 * p0[k] + (2 * d1 * d1 + 3 * d1 * d2 + d2 * d2) * p1[k]) / (3 * d1 * (d1 + d2)))
+    const c2 = i === p.length - 2
+      ? [p2[0] - (p2[0] - p1[0]) / 3, p2[1] - (p2[1] - p1[1]) / 3]
+      : [0, 1].map(k => (d3 * d3 * p1[k] - d2 * d2 * p3[k] + (2 * d3 * d3 + 3 * d3 * d2 + d2 * d2) * p2[k]) / (3 * d3 * (d3 + d2)))
+    out.bezierCurveTo(c1[0], c1[1], c2[0], c2[1], p2[0], p2[1])
+  }
+  return out
+}
+
+/**
+ * Points every `step` px along each subpath of a path, with how far along it they lie.
+ * @param {Path} path @param {number} step
+ * @returns {{ x: number[], y: number[], s: number[], length: number }[]}
+ */
+function samplesAlong(path, step) {
+  const { segments } = measure(path)
+  /** @type {Segment[][]} */
+  const runs = []
+  for (const seg of segments) {
+    if (seg.opens || runs.length === 0) runs.push([])
+    runs[runs.length - 1].push(seg)
+  }
+  return runs.map(run => {
+    const length = run.reduce((sum, seg) => sum + seg.length, 0)
+    const count = Math.max(1, Math.ceil(length / step))
+    /** @type {{ x: number[], y: number[], s: number[], length: number }} */
+    const out = { x: [], y: [], s: [], length }
+    for (let k = 0; k <= count; k++) {
+      const s = (length * k) / count
+      const found = locate(run, s)
+      if (!found) continue
+      const { s: seg, u } = found
+      const [x, y] = seg.p.length === 4 ? [seg.p[0] + (seg.p[2] - seg.p[0]) * u, seg.p[1] + (seg.p[3] - seg.p[1]) * u] : cubicPoint(seg.p, u)
+      out.x.push(x)
+      out.y.push(y)
+      out.s.push(s)
+    }
+    return out
+  })
+}
+
+/**
+ * A brush stroke along a line: a filled shape whose width follows pressure, tapers at its ends and wavers a little if
+ * asked, as ink from a brush or a pen. It is built from round dabs and the pieces between them, all wound the same
+ * way, so sharp turns and overlaps fill solid with the nonzero rule, unlike a stroke offset to both sides, which folds
+ * over itself on the inside of a tight turn. start and end draw part of it, for writing it on; the width along it stays
+ * the same as for the whole stroke, and `tip` narrows the end that is being drawn, like a pen still on the paper.
+ * @param {Path | ReadonlyArray<readonly number[]>} line A path, or points as [x, y] or [x, y, pressure 0..1] that a
+ *   smooth curve joins, as a tablet records them.
+ * @param {{ width?: number, pressure?: (u: number) => number, taper?: number | readonly [number, number], tip?: number,
+ *   start?: number, end?: number, jitter?: number, seed?: number | string, step?: number }} [options] width is the
+ *   widest it gets, in px (default 8); pressure gives 0..1 at each fraction u of the length; taper is how many px each
+ *   end takes to reach full width (default 0, round ends); jitter (0..1) wavers the width by seeded noise; step is the
+ *   spacing of the dabs (default a quarter of the width).
+ * @returns {Path} Fill it; its outlines all run the same way.
+ */
+export function brush(line, { width = 8, pressure, taper = 0, tip = 0, start = 0, end = 1, jitter = 0, seed = 0, step } = {}) {
+  if (!(width > 0)) throw new RangeError(`brush: width must be above 0, got ${width}`)
+  const [taperIn, taperOut] = typeof taper === 'number' ? [taper, taper] : taper
+  if (!(taperIn >= 0 && taperOut >= 0)) throw new RangeError('brush: taper must be 0 or more px')
+  const spacing = step ?? Math.max(0.35, width / 4)
+  if (!(spacing > 0)) throw new RangeError(`brush: step must be above 0, got ${step}`)
+  const isPath = line instanceof Path
+  if (!isPath && !Array.isArray(line)) throw new TypeError('brush: give a path, or points as [x, y] or [x, y, pressure]')
+  const centre = isPath ? /** @type {Path} */ (line) : throughPoints(/** @type {ReadonlyArray<readonly number[]>} */ (line))
+  // Pressure recorded at the points, placed by how far along the curve each point lies.
+  /** @type {{ s: number, p: number }[] | null} */
+  let recorded = null
+  if (!isPath) {
+    const points = /** @type {ReadonlyArray<readonly number[]>} */ (line)
+    if (points.some(q => q.length > 2)) {
+      const { segments } = measure(centre)
+      let s = 0
+      recorded = points.map((q, i) => {
+        if (i > 0) s += segments[i - 1]?.length ?? 0
+        return { s, p: Math.min(1, Math.max(0, q[2] ?? 1)) }
+      })
+    }
+  }
+  /** @param {number} s */
+  const recordedAt = s => {
+    if (!recorded) return 1
+    let k = 0
+    while (k + 1 < recorded.length && recorded[k + 1].s < s) k++
+    const a = recorded[k]
+    const b = recorded[Math.min(recorded.length - 1, k + 1)]
+    return b.s > a.s ? a.p + ((b.p - a.p) * (s - a.s)) / (b.s - a.s) : a.p
+  }
+  const options = { seed: `brush:${seed}` }
+  const out = new Path()
+  for (const run of samplesAlong(centre, spacing)) {
+    const L = run.length
+    const from = Math.max(0, Math.min(1, start)) * L
+    const to = Math.max(0, Math.min(1, end)) * L
+    if (to <= from || run.x.length < 2) continue
+    /** @param {number} s */
+    const half = s => {
+      let k = (width / 2) * recordedAt(s) * (pressure ? Math.max(0, pressure(L > 0 ? s / L : 0)) : 1)
+      if (taperIn > 0) k *= Math.sin((Math.PI / 2) * Math.min(1, s / taperIn))
+      if (taperOut > 0) k *= Math.sin((Math.PI / 2) * Math.min(1, Math.max(0, L - s) / taperOut))
+      if (tip > 0 && to < L) k *= Math.min(1, Math.max(0, to - s) / tip)
+      if (jitter > 0) k *= 1 + jitter * noise.fbm1(s / (width * 3), options)
+      return Math.max(0, k)
+    }
+    // The samples inside [from, to], with the two ends cut exactly.
+    /** @type {[number, number, number][]} */
+    const dabs = []
+    for (let k = 0; k < run.s.length; k++) {
+      const s = run.s[k]
+      if (s < from || s > to) continue
+      dabs.push([run.x[k], run.y[k], s])
+    }
+    for (const at of [from, to]) {
+      if (dabs.some(d => Math.abs(d[2] - at) < 1e-9)) continue
+      const k = Math.min(run.s.length - 2, Math.max(0, run.s.findIndex(s => s > at) - 1))
+      const f = (at - run.s[k]) / Math.max(1e-12, run.s[k + 1] - run.s[k])
+      dabs.push([run.x[k] + (run.x[k + 1] - run.x[k]) * f, run.y[k] + (run.y[k + 1] - run.y[k]) * f, at])
+    }
+    dabs.sort((a, b) => a[2] - b[2])
+    const radii = dabs.map(d => half(d[2]))
+    for (let k = 0; k < dabs.length; k++) {
+      const [x, y] = dabs[k]
+      const r = radii[k]
+      if (r > 1e-3) {
+        out.moveTo(x + r, y)
+        out.ellipse(x, y, r, r, 0, 0, TAU)
+        out.closePath()
+      }
+      if (k + 1 === dabs.length) continue
+      const [x1, y1] = dabs[k + 1]
+      const r1 = radii[k + 1]
+      const len = Math.hypot(x1 - x, y1 - y)
+      if (len < 1e-9 || (r <= 1e-3 && r1 <= 1e-3)) continue
+      // The piece between two dabs, wound clockwise on screen like the dabs.
+      const nx = -(y1 - y) / len
+      const ny = (x1 - x) / len
+      out.moveTo(x - nx * r, y - ny * r)
+      out.lineTo(x1 - nx * r1, y1 - ny * r1)
+      out.lineTo(x1 + nx * r1, y1 + ny * r1)
+      out.lineTo(x + nx * r, y + ny * r)
+      out.closePath()
+    }
+  }
+  return out
 }

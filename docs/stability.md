@@ -40,7 +40,10 @@ Experimental in 1.0:
   new item types and fields.
 - The WebGL2 renderer.
 - The `mesh` and `transition` nodes, the `effects` prop, `EFFECTS` and `TRANSITIONS`.
-- The addons `fx` and `trace`, and `gridMesh` from `deform`.
+- The addons `fx`, `trace`, `tracking` and `parts`, and `gridMesh` from `deform`.
+- Newer parts of stable addons: `captions`, `captionAt`, `captionText` and `transcriptWords` in `edit`; `stackSheet`
+  and `spriteStack` in `cel`; `brush` in `path`; `ramp` in `color`; `project`, `cameraSpeed` and `fly` in `camera`.
+- The `tint` prop on `image` and `mesh`, and `samples: 'auto'` in `motionBlur`.
 - Every adapter: `rapier`, `lottie`, `rive`, `three`, `pixi` and `canvas`.
 
 ## What stays the same across machines

@@ -421,6 +421,77 @@ export function sprite({ sheet, src, tag, frame, smooth = sheet?.smooth, ...prop
   ])
 }
 
+/**
+ * A sheet of sprite stack slices: each slice's crop in the image, bottom slice first, each `width` by `depth` px.
+ * @typedef {{ slices: number, width: number, depth: number, crops: ReadonlyArray<readonly [number, number, number, number]> }} StackSheet
+ */
+
+/**
+ * Describes an image of sprite stack slices: the .stack.json that motlab-assets' slices.py writes (its image goes in
+ * the scene's assets.images), or any image of `slices` equal slices in a row (layout 'column' for one under another),
+ * bottom first (order 'top-first' for exporters that start at the top).
+ * @param {{ slices: number, width?: number, depth?: number, size?: readonly [number, number], layout?: 'row' | 'column',
+ *   order?: 'bottom-first' | 'top-first' }} spec width and depth, or size, are one slice's size in px.
+ * @returns {StackSheet}
+ */
+export function stackSheet({ slices, width, depth, size, layout = 'row', order = 'bottom-first' }) {
+  const [w, d] = size ?? [width, depth]
+  if (!(Number.isInteger(slices) && slices > 0)) throw new RangeError(`stackSheet: slices must be a whole number above 0, got ${slices}`)
+  if (!(Number(w) > 0 && Number(d) > 0)) throw new TypeError('stackSheet: give the size of one slice, as width and depth or size: [w, d]')
+  if (layout !== 'row' && layout !== 'column') throw new RangeError(`stackSheet: layout must be 'row' or 'column', got ${layout}`)
+  if (order !== 'bottom-first' && order !== 'top-first') throw new RangeError(`stackSheet: order must be 'bottom-first' or 'top-first', got ${order}`)
+  const crops = Array.from({ length: slices }, (_, i) => {
+    const k = order === 'top-first' ? slices - 1 - i : i
+    return Object.freeze(/** @type {const} */ ([layout === 'row' ? k * Number(w) : 0, layout === 'row' ? 0 : k * Number(d), Number(w), Number(d)]))
+  })
+  return Object.freeze({ slices, width: Number(w), depth: Number(d), crops: Object.freeze(crops) })
+}
+
+/**
+ * A sprite stack: an object drawn as slices from bottom to top, each turned by `angle` and lifted up the screen, so a
+ * flat picture reads as solid while it turns. The node's origin is the middle of the bottom slice, and its scale is px
+ * per voxel. `pitch`, degrees above the horizon, sets how the stack is seen: slices flatten by its sine and step up by
+ * its cosine. Without it, `squash` and `spacing` set those apart (1 and 1, the usual stacked look). `shade` darkens the
+ * bottom slice by that fraction and the ones above less, so the height reads. Each slice is drawn `fill` times between
+ * steps so no gap shows when it is scaled up; by default, enough for the node's own scale.
+ * @param {GroupProps & { sheet: StackSheet, src: string, angle?: Value<number>, pitch?: Value<number>,
+ *   spacing?: Value<number>, squash?: Value<number>, shade?: number, fill?: number, smooth?: boolean }} props src is
+ *   the key of the slices' image in the scene's assets.images.
+ * @returns {Node}
+ */
+export function spriteStack({ sheet, src, angle = 0, pitch, spacing = 1, squash = 1, shade = 0, fill, smooth = false, ...props }) {
+  if (!sheet || !Array.isArray(sheet.crops)) throw new TypeError('spriteStack: sheet must come from stackSheet()')
+  if (!(shade >= 0 && shade <= 1)) throw new RangeError(`spriteStack: shade must be from 0 to 1, got ${shade}`)
+  const n = sheet.slices
+  /** @param {number} t */
+  const flatten = t => Math.max(1e-3, pitch === undefined ? at(squash, t) : Math.sin(at(pitch, t) * (Math.PI / 180)))
+  /** @param {number} t */
+  const step = t => (pitch === undefined ? at(spacing, t) : Math.cos(at(pitch, t) * (Math.PI / 180)))
+  const own = typeof props.scale === 'number' ? Math.abs(props.scale) : Array.isArray(props.scale) ? Math.max(...props.scale.map(Math.abs)) : 1
+  const copies = fill ?? Math.min(8, Math.max(1, Math.ceil(own * (typeof spacing === 'number' && pitch === undefined ? spacing : 1))))
+  if (!(Number.isInteger(copies) && copies > 0)) throw new RangeError(`spriteStack: fill must be a whole number above 0, got ${fill}`)
+  const slices = []
+  for (let i = 0; i < n; i++) {
+    const dark = n > 1 ? shade * (1 - i / (n - 1)) : shade
+    for (let k = 0; k < copies; k++) {
+      const lift = i + k / copies
+      slices.push(image({
+        src,
+        crop: sheet.crops[i],
+        w: sheet.width,
+        h: sheet.depth,
+        anchor: [sheet.width / 2, sheet.depth / 2],
+        rotation: angle,
+        // Inside the flattened group, so the lift is divided back out to stay `step` px a slice on screen.
+        y: t => (-lift * step(t)) / flatten(t),
+        smooth,
+        ...(dark > 0 ? { tint: `rgba(0, 0, 0, ${dark})` } : {}),
+      }))
+    }
+  }
+  return group(props, [group({ scale: t => [1, flatten(t)] }, slices)])
+}
+
 const BIG = 1e5
 
 /**

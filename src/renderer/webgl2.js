@@ -5,8 +5,12 @@ import { canvas2d, loadAssets, prepareVideos, videoFrame } from './canvas2d.js'
 import { makeSurface, pngOf, pixelHash, comparePixels } from './pixels.js'
 import { fontSize, layoutText } from './text-layout.js'
 import { STRIDE } from '../core/nodes.js'
+import { pathBounds } from '../core/path.js'
 import { hash } from '../core/hash.js'
 import { rand } from '../core/rand.js'
+import { MATRIX_EFFECTS, TABLE_EFFECTS, MAX_PALETTE, colorMatrix, channelTables, cubeTables, keyOf, shadowMatrix, ditherOf } from './grade.js'
+import { MAX_LIGHTS, RAYS, TAPS, lightingOf, boxRadii } from './lighting.js'
+import { MAX_WARPS, packWarps, pinInverse } from './warp.js'
 
 /** @typedef {import('../core/scene.js').Scene} Scene */
 /** @typedef {import('../core/scene.js').DisplayItem} DisplayItem */
@@ -117,6 +121,24 @@ vec4 blend(vec4 s, vec4 d, int mode) {
   vec3 cs = s.a > 0.0 ? s.rgb / s.a : vec3(0.0);
   vec3 cb = d.a > 0.0 ? d.rgb / d.a : vec3(0.0);
   return vec4(s.rgb * (1.0 - d.a) + d.rgb * (1.0 - s.a) + s.a * d.a * mixColor(cb, cs, mode), s.a + d.a - s.a * d.a);
+}
+`
+
+// Bilinear reads at canvas px (top row first), what lies outside the frame clear, as warp.js reads on the CPU.
+const BILINEAR = `
+vec4 at(sampler2D image, vec2 p, ivec2 full) {
+  vec2 f = p - 0.5;
+  vec2 i0 = floor(f);
+  vec2 u = f - i0;
+  vec4 sum = vec4(0.0);
+  for (int j = 0; j < 2; j++) {
+    for (int i = 0; i < 2; i++) {
+      ivec2 q = ivec2(i0) + ivec2(i, j);
+      if (q.x < 0 || q.y < 0 || q.x >= full.x || q.y >= full.y) continue;
+      sum += texelFetch(image, ivec2(q.x, full.y - 1 - q.y), 0) * (i == 1 ? u.x : 1.0 - u.x) * (j == 1 ? u.y : 1.0 - u.y);
+    }
+  }
+  return sum;
 }
 `
 
@@ -234,6 +256,455 @@ void main() {
   float k = strength * clamp((length((uv - 0.5) * size) - r * radius) / max(r - r * radius, 1e-4), 0.0, 1.0);
   color = vec4(c.rgb * (1.0 - k), c.a);
 }`,
+
+  // The layer's alpha through an affine map, as a white mask: inv takes a canvas px (top row first) to where it reads.
+  shadowShape: `${HEAD}
+uniform sampler2D src;
+uniform mat3 inv;
+uniform vec2 size;
+void main() {
+  vec2 p = (inv * vec3(vec2(uv.x, 1.0 - uv.y) * size, 1.0)).xy;
+  vec2 st = vec2(p.x / size.x, 1.0 - p.y / size.y);
+  color = vec4(all(greaterThanEqual(st, vec2(0.0))) && all(lessThanEqual(st, vec2(1.0))) ? texture(src, st).a : 0.0);
+}`,
+
+  // The blurred mask, hardened by spread and coloured, under the layer.
+  shadowUnder: `${HEAD}
+uniform sampler2D src, mask;
+uniform vec4 tint;
+uniform float spread;
+void main() {
+  float a = texture(mask, uv).a;
+  vec4 c = texture(src, uv);
+  color = c + tint * (spread >= 1.0 ? step(1e-6, a) : min(1.0, a / (1.0 - spread))) * (1.0 - c.a);
+}`,
+
+  // Shade where the moved, blurred mask does not reach, inside the layer, blended on with a mode.
+  innerShadow: `${HEAD}${BLEND}
+uniform sampler2D src, mask;
+uniform vec4 tint;
+uniform float spread;
+uniform int mode;
+void main() {
+  float a = texture(mask, uv).a;
+  vec4 c = texture(src, uv);
+  float k = 1.0 - (spread >= 1.0 ? step(1e-6, a) : min(1.0, a / (1.0 - spread)));
+  color = blend(tint * k * c.a, c, mode);
+}`,
+
+  // The alpha-weighted mean of each block, one block per pixel of a smaller target; blocks start at the top left.
+  blockMean: `${HEAD}
+uniform sampler2D src;
+uniform int block;
+uniform ivec2 full, cells;
+void main() {
+  ivec2 cell = ivec2(gl_FragCoord.xy);
+  int top = (cells.y - 1 - cell.y) * block;
+  int left = cell.x * block;
+  vec4 sum = vec4(0.0);
+  float count = 0.0;
+  for (int y = top; y < min(top + block, full.y); y++) {
+    for (int x = left; x < min(left + block, full.x); x++) {
+      sum += texelFetch(src, ivec2(x, full.y - 1 - y), 0);
+      count += 1.0;
+    }
+  }
+  color = sum / count;
+}`,
+
+  // Each pixel shows the mean of its block.
+  blockShow: `${HEAD}
+uniform sampler2D means;
+uniform int block;
+uniform ivec2 full, cells;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  color = texelFetch(means, ivec2(p.x / block, cells.y - 1 - (full.y - 1 - p.y) / block), 0);
+}`,
+
+  // Ordered dithering through a Bayer matrix, to the nearest palette colour in OKLab or to levels per channel.
+  dither: `${HEAD}
+uniform sampler2D src;
+uniform int n, levels, count, height;
+uniform float amount, spread, cell;
+uniform vec3 lab[${MAX_PALETTE}], rgb[${MAX_PALETTE}];
+float bayer(int x, int y) {
+  int u = (x % n) ^ (y % n);
+  int v = y % n;
+  int bits = n == 2 ? 1 : n == 4 ? 2 : 3;
+  int rank = 0;
+  for (int i = 0; i < 3; i++) {
+    if (i >= bits) break;
+    rank |= (((u >> i) & 1) << (2 * (bits - 1 - i) + 1)) | (((v >> i) & 1) << (2 * (bits - 1 - i)));
+  }
+  return (float(rank) + 0.5) / float(n * n) - 0.5;
+}
+vec3 oklab(vec3 c) {
+  vec3 l = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+  vec3 lms = vec3(
+    dot(l, vec3(0.4122214708, 0.5363325363, 0.0514459929)),
+    dot(l, vec3(0.2119034982, 0.6806995451, 0.1073969566)),
+    dot(l, vec3(0.0883024619, 0.2817188376, 0.6299787005)));
+  lms = pow(lms, vec3(1.0 / 3.0));
+  return vec3(
+    dot(lms, vec3(0.2104542553, 0.793617785, -0.0040720468)),
+    dot(lms, vec3(1.9779984951, -2.428592205, 0.4505937099)),
+    dot(lms, vec3(0.0259040371, 0.7827717662, -0.808675766)));
+}
+void main() {
+  vec4 c = texture(src, uv);
+  if (c.a <= 0.0) { color = vec4(0.0); return; }
+  vec3 s = c.rgb / c.a;
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float t = bayer(int(floor(float(p.x) / cell)), int(floor(float(height - 1 - p.y) / cell))) * amount;
+  vec3 o;
+  if (count > 0) {
+    vec3 q = round(clamp(s + t * spread, 0.0, 1.0) * 255.0) / 255.0;
+    vec3 l = oklab(q);
+    int best = 0;
+    float nearest = 1e9;
+    for (int i = 0; i < ${MAX_PALETTE}; i++) {
+      if (i >= count) break;
+      vec3 d = l - lab[i];
+      float dd = dot(d, d);
+      if (dd < nearest) { nearest = dd; best = i; }
+    }
+    o = rgb[best];
+  } else {
+    float steps = float(levels - 1);
+    o = clamp(floor(s * steps + 0.5 + t) / steps, 0.0, 1.0);
+  }
+  color = vec4(o * c.a, c.a);
+}`,
+
+  // One box blur of radius r along dir, with what lies past the frame read as empty, as lighting's height needs.
+  box: `${HEAD}
+uniform sampler2D src;
+uniform ivec2 dir, full;
+uniform int r;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 sum = vec4(0.0);
+  for (int i = -r; i <= r; i++) {
+    ivec2 q = p + dir * i;
+    if (q.x >= 0 && q.y >= 0 && q.x < full.x && q.y < full.y) sum += texelFetch(src, q, 0);
+  }
+  color = sum / float(2 * r + 1);
+}`,
+
+  // Each light's shadow map, a row per light: how far each ray goes before an occluder stops it, in whole px, packed
+  // into two bytes so it reads back exactly.
+  shadowMaps: `${HEAD}
+uniform sampler2D occ;
+uniform vec4 lightA[${MAX_LIGHTS}], lightC[${MAX_LIGHTS}];
+uniform ivec2 full;
+bool blocked(vec2 p) {
+  ivec2 q = ivec2(floor(p));
+  return q.x >= 0 && q.y >= 0 && q.x < full.x && q.y < full.y && texelFetch(occ, ivec2(q.x, full.y - 1 - q.y), 0).a > 0.5;
+}
+void main() {
+  int k = int(gl_FragCoord.x);
+  vec4 A = lightA[int(gl_FragCoord.y)];
+  vec4 C = lightC[int(gl_FragCoord.y)];
+  vec2 size = vec2(full);
+  float diagonal = length(size);
+  vec2 start;
+  vec2 dir;
+  float reach;
+  if (A.w == 1.0) {
+    vec2 o = size * 0.5 - C.xy * diagonal * 0.5;
+    start = o + vec2(-C.y, C.x) * ((float(k) + 0.5) / ${RAYS}.0 - 0.5) * diagonal;
+    dir = C.xy;
+    reach = diagonal;
+  } else {
+    float a = 6.283185307179586 * (float(k) + 0.5) / ${RAYS}.0;
+    start = A.xy;
+    dir = vec2(cos(a), sin(a));
+    reach = C.w > 0.0 ? C.w : diagonal * 2.0;
+  }
+  float d = 0.0;
+  while (d < reach && !blocked(start + dir * d)) d += 1.0;
+  color = vec4(floor(d / 256.0) / 255.0, mod(d, 256.0) / 255.0, 0.0, 1.0);
+}`,
+
+  // The surface lit: ambient, then each light's diffuse and shine, times how much of it gets past the occluders.
+  lighting: `${HEAD}
+uniform sampler2D src, heightMap, normalMap, occ, shadows;
+uniform vec4 lightA[${MAX_LIGHTS}], lightB[${MAX_LIGHTS}], lightC[${MAX_LIGHTS}], lightD[${MAX_LIGHTS}];
+uniform int count, hasHeight, hasNormals, hasOcc, flipY;
+uniform ivec2 full;
+uniform vec3 ambient;
+uniform float lift, specular, shininess, softness;
+float heightAt(int x, int y) {
+  return texelFetch(heightMap, ivec2(clamp(x, 0, full.x - 1), full.y - 1 - clamp(y, 0, full.y - 1)), 0).r;
+}
+float visibility(int li, vec2 p) {
+  vec4 A = lightA[li];
+  vec4 C = lightC[li];
+  vec2 size = vec2(full);
+  float ray;
+  float d;
+  if (A.w == 1.0) {
+    float diagonal = length(size);
+    vec2 o = size * 0.5 - C.xy * diagonal * 0.5;
+    ray = (dot(p - o, vec2(-C.y, C.x)) / diagonal + 0.5) * ${RAYS}.0 - 0.5;
+    d = dot(p - o, C.xy);
+  } else {
+    float a = atan(p.y - A.y, p.x - A.x);
+    if (a < 0.0) a += 6.283185307179586;
+    ray = a / 6.283185307179586 * ${RAYS}.0 - 0.5;
+    d = length(p - A.xy);
+  }
+  float lit = 0.0;
+  for (int t = -${TAPS}; t <= ${TAPS}; t++) {
+    int k = int(floor(ray + float(t) * softness * 4.0 + 0.5));
+    k = A.w == 1.0 ? clamp(k, 0, ${RAYS} - 1) : ((k % ${RAYS}) + ${RAYS}) % ${RAYS};
+    vec4 s = texelFetch(shadows, ivec2(k, li), 0);
+    if (d <= round(s.r * 255.0) * 256.0 + round(s.g * 255.0) + 0.5) lit += 1.0;
+  }
+  return lit / ${2 * TAPS + 1}.0;
+}
+void main() {
+  vec4 c = texture(src, uv);
+  if (c.a <= 0.0) { color = vec4(0.0); return; }
+  int x = int(gl_FragCoord.x);
+  int y = full.y - 1 - int(gl_FragCoord.y);
+  vec2 p = vec2(float(x) + 0.5, float(y) + 0.5);
+  vec3 n = vec3(0.0, 0.0, 1.0);
+  vec4 nm = hasNormals == 1 ? texelFetch(normalMap, ivec2(gl_FragCoord.xy), 0) : vec4(0.0);
+  if (nm.a > 0.5) {
+    n = nm.rgb / nm.a * 2.0 - 1.0;
+    if (flipY == 1) n.y = -n.y;
+  } else if (hasHeight == 1 && lift > 0.0) {
+    n = vec3(-lift * (heightAt(x + 1, y) - heightAt(x - 1, y)) / 2.0, -lift * (heightAt(x, y + 1) - heightAt(x, y - 1)) / 2.0, 1.0);
+  }
+  n = normalize(n);
+  vec3 diffuse = ambient;
+  vec3 shine = vec3(0.0);
+  bool self = hasOcc == 1 && texelFetch(occ, ivec2(gl_FragCoord.xy), 0).a > 0.5;
+  for (int k = 0; k < ${MAX_LIGHTS}; k++) {
+    if (k >= count) break;
+    vec4 A = lightA[k];
+    vec4 B = lightB[k];
+    vec4 C = lightC[k];
+    vec4 D = lightD[k];
+    vec3 l;
+    float fade = 1.0;
+    if (A.w == 1.0) {
+      l = vec3(-C.x * cos(C.z), -C.y * cos(C.z), sin(C.z));
+    } else {
+      l = vec3(A.x - p.x, A.y - p.y, A.z);
+      float across = length(l.xy);
+      if (C.w > 0.0) fade = pow(1.0 - min(1.0, across / C.w), 2.0);
+      float aim = across > 0.0 ? -dot(l.xy, C.xy) / across : 1.0;
+      if (A.w == 2.0) fade *= D.x == D.y ? step(D.x, aim) : smoothstep(D.x, D.y, aim);
+      l = normalize(l);
+    }
+    if (fade <= 0.0) continue;
+    if (hasOcc == 1 && !self) fade *= visibility(k, p);
+    if (fade <= 0.0) continue;
+    diffuse += B.rgb * max(0.0, dot(n, l)) * fade;
+    if (specular > 0.0) shine += B.rgb * specular * fade * pow(max(0.0, dot(n, normalize(l + vec3(0.0, 0.0, 1.0)))), shininess);
+  }
+  vec3 s = c.rgb / c.a;
+  color = vec4(clamp(s * diffuse + shine, 0.0, 1.0) * c.a, c.a);
+}`,
+
+  // Warps, as warp.js's warpAt works them out, with the crack's randomness from the integer hash.
+  distort: `${HEAD}${HASH}${BILINEAR}
+uniform sampler2D src;
+uniform vec4 W[${MAX_WARPS * 3}];
+uniform int count;
+uniform vec2 size;
+const float TAU = 6.283185307179586;
+float hash2(float a, float b) {
+  return float(mixBits(uint(int(round(a))) ^ mixBits(uint(int(round(b))) + 0x9e3779b9u))) / 4294967295.0;
+}
+void main() {
+  vec2 p = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
+  vec2 off = vec2(0.0);
+  float shade = 0.0;
+  float split = 0.0;
+  for (int i = 0; i < ${MAX_WARPS}; i++) {
+    if (i >= count) break;
+    vec4 a = W[i * 3];
+    vec4 b = W[i * 3 + 1];
+    vec4 c = W[i * 3 + 2];
+    vec2 d = p - a.yz;
+    float age = a.w;
+    float r = length(d);
+    vec2 dir = r > 1e-4 ? d / r : vec2(0.0);
+    if (a.x == 1.0) {
+      float x = (b.z * age - r) / b.y;
+      if (age > 0.0 && x > 0.0 && x < c.x) {
+        float env = sin(3.141592653589793 * x / c.x) * exp(-b.w * age) / sqrt(1.0 + r / b.y) * smoothstep(0.0, b.y, r);
+        off -= dir * b.x * env * cos(TAU * x);
+        shade += c.y * env * sin(TAU * x);
+      }
+    } else if (a.x == 2.0) {
+      float x = (r - b.z * age) / b.y;
+      float g = x * exp(-x * x) * exp(-b.w * max(age, 0.0));
+      if (age > 0.0) { off -= dir * b.x * g * 1.65; split += abs(g) * c.x; shade += 0.15 * g; }
+    } else if (a.x == 3.0) {
+      float s = r / b.y;
+      if (s < 1.0) off -= d * b.x * (1.0 - s) * (1.0 - s);
+    } else if (a.x == 4.0) {
+      float s = r / b.y;
+      if (s < 1.0) {
+        float th = b.x * (1.0 - s) * (1.0 - s);
+        off += vec2(cos(th) * d.x - sin(th) * d.y, sin(th) * d.x + cos(th) * d.y) - d;
+      }
+    } else if (a.x == 5.0) {
+      float s = b.z > 0.0 ? r / b.z : 0.0;
+      if (s < 1.0) { float f = (1.0 - s * s) * (1.0 - s * s); off -= b.xy * f; }
+    } else if (a.x == 6.0) {
+      float R = b.x;
+      if (R > 0.0 && r < R) {
+        float n = max(floor(b.z), 3.0);
+        float th = atan(d.y, d.x) + 3.141592653589793;
+        float sec = TAU / n;
+        float s0 = floor(th / sec);
+        float best = 1e9;
+        for (int k = -1; k <= 2; k++) {
+          float sk = mod(s0 + float(k), n);
+          float an = (sk + 0.2 + 0.6 * hash2(sk, c.x)) * sec;
+          an += 0.05 * sin(r / R * (6.0 + 6.0 * hash2(sk, c.x + 1.0)) + sk);
+          float da = mod(th - an + 3.141592653589793, TAU) - 3.141592653589793;
+          if (abs(da) < abs(best)) best = da;
+        }
+        float id = mod(s0 + (best > 0.0 ? 0.0 : -1.0), n);
+        float ring = 0.0;
+        float rl = 1e9;
+        for (int k = 1; k <= 3; k++) {
+          float rr = R * (0.18 + 0.27 * float(k - 1)) * (0.8 + 0.4 * hash2(id + c.x, float(k)));
+          if (hash2(id * 3.0 + float(k), c.x) < 0.75) { rl = min(rl, abs(r - rr)); if (r > rr) ring = float(k); }
+        }
+        float w = 0.9 + 1.3 * (1.0 - r / R);
+        float fade = 1.0 - smoothstep(0.7, 1.0, r / R);
+        float line = max(1.0 - smoothstep(0.0, w, r * abs(best)), 1.0 - smoothstep(0.0, w, rl)) * fade;
+        vec2 h = vec2(hash2(id + c.x, ring + c.x), hash2(id + c.x + 19.0, ring + c.x + 19.0)) - 0.5;
+        off -= (dir * (0.5 + hash2(id + 9.0, ring)) + h) * b.y * fade * smoothstep(0.0, 0.12 * R, r);
+        shade -= b.w * line;
+        shade += 0.35 * b.w * (1.0 - smoothstep(0.0, w * 2.5, r * abs(best - 0.004))) * fade * (best >= 0.0 ? 1.0 : 0.0);
+      }
+    }
+  }
+  ivec2 full = ivec2(size);
+  vec4 col = at(src, p + off, full);
+  if (split > 0.001) {
+    col.r = at(src, p + off * (1.0 + split), full).r;
+    col.b = at(src, p + off * (1.0 - split), full).b;
+  }
+  color = col.a > 0.0 ? vec4(clamp(col.rgb / col.a * (1.0 + shade), 0.0, 1.0) * col.a, col.a) : vec4(0.0);
+}`,
+
+  // Corner pin: each pixel reads where the inverse homography sends it, inside the box only, four reads a pixel.
+  cornerPin: `${HEAD}${BILINEAR}
+uniform sampler2D src;
+uniform mat3 inv;
+uniform vec4 box;
+uniform vec2 size;
+vec2 through(vec2 q) {
+  vec3 s = inv * vec3(q, 1.0);
+  return s.z > 0.0 ? s.xy / s.z : vec2(-1e9);
+}
+void main() {
+  vec4 sum = vec4(0.0);
+  vec2 q0 = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
+  vec2 c = through(q0);
+  vec2 r = through(q0 + vec2(1.0, 0.0));
+  vec2 d = through(q0 + vec2(0.0, 1.0));
+  // Four reads where the picture shrinks, one elsewhere, as warp.js's applyPin does.
+  int taps = c.x > -1e8 && r.x > -1e8 && d.x > -1e8 && max(distance(r, c), distance(d, c)) > 1.25 ? 4 : 1;
+  for (int k = 0; k < 4; k++) {
+    if (k >= taps) break;
+    vec2 q = taps == 1 ? q0 : q0 + vec2(k == 0 || k == 2 ? -0.25 : 0.25, k < 2 ? -0.25 : 0.25);
+    vec3 s = inv * vec3(q, 1.0);
+    if (s.z <= 0.0) continue;
+    vec2 p = s.xy / s.z;
+    if (p.x < box.x || p.y < box.y || p.x > box.x + box.z || p.y > box.y + box.w) continue;
+    sum += at(src, p, ivec2(size)) / float(taps);
+  }
+  color = sum;
+}`,
+
+  // Light wrap: the blurred backdrop screened over the layer where its blurred alpha shows an edge.
+  lightWrap: `${HEAD}
+uniform sampler2D src, behind, soft;
+uniform float amount;
+void main() {
+  vec4 c = texture(src, uv);
+  if (c.a <= 0.0) { color = vec4(0.0); return; }
+  vec4 b = texture(behind, uv);
+  vec3 bg = b.a > 0.0 ? b.rgb / b.a : vec3(0.0);
+  float k = clamp(amount * (1.0 - texture(soft, uv).a) * 2.0, 0.0, 1.0);
+  vec3 s = c.rgb / c.a;
+  color = vec4(mix(s, 1.0 - (1.0 - s) * (1.0 - bg), k) * c.a, c.a);
+}`,
+
+  // A 4 by 5 colour matrix on colour that is not premultiplied, clamped as the other renderers clamp it.
+  colorMatrix: `${HEAD}
+uniform sampler2D src;
+uniform mat4 m;
+uniform vec4 offset;
+void main() {
+  vec4 c = texture(src, uv);
+  vec4 s = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0);
+  vec4 o = clamp(m * s + offset, 0.0, 1.0);
+  color = vec4(o.rgb * o.a, o.a);
+}`,
+
+  // 256 samples per channel, read between samples so colour from a half float layer stays smooth.
+  tables: `${HEAD}
+uniform sampler2D src, table;
+float lookup(float x, int channel) {
+  float p = clamp(x, 0.0, 1.0) * 255.0;
+  int i = int(min(floor(p), 254.0));
+  return mix(texelFetch(table, ivec2(i, 0), 0)[channel], texelFetch(table, ivec2(i + 1, 0), 0)[channel], p - float(i));
+}
+void main() {
+  vec4 c = texture(src, uv);
+  if (c.a <= 0.0) { color = vec4(0.0); return; }
+  vec3 s = c.rgb / c.a;
+  color = vec4(vec3(lookup(s.r, 0), lookup(s.g, 1), lookup(s.b, 2)) * c.a, c.a);
+}`,
+
+  // A 3D LUT, filtered trilinearly by the texture unit between its samples.
+  cube: `${HEAD}
+precision highp sampler3D;
+uniform sampler2D src;
+uniform sampler3D cube;
+uniform vec3 lo, hi;
+uniform float size, amount;
+void main() {
+  vec4 c = texture(src, uv);
+  if (c.a <= 0.0) { color = vec4(0.0); return; }
+  vec3 s = c.rgb / c.a;
+  vec3 k = clamp((s - lo) / (hi - lo), 0.0, 1.0);
+  vec3 g = texture(cube, (k * (size - 1.0) + 0.5) / size).rgb;
+  color = vec4(clamp(mix(s, g, amount), 0.0, 1.0) * c.a, c.a);
+}`,
+
+  // Alpha from the distance to the key's chroma (BT.709 Cb, Cr), and spill taken out along the key's direction.
+  chromaKey: `${HEAD}
+uniform sampler2D src;
+uniform vec2 keyChroma, dir;
+uniform float len, tolerance, softness, spill;
+void main() {
+  vec4 c = texture(src, uv);
+  if (c.a <= 0.0) { color = vec4(0.0); return; }
+  vec3 s = c.rgb / c.a;
+  float y = dot(s, vec3(0.2126, 0.7152, 0.0722));
+  vec2 ch = vec2((s.b - y) / 1.8556, (s.r - y) / 1.5748);
+  float keep = smoothstep(tolerance, tolerance + softness, length(ch - keyChroma) / len);
+  float along = dot(ch, dir);
+  if (along > 0.0) ch -= spill * along * dir;
+  float r = y + 1.5748 * ch.y;
+  float b = y + 1.8556 * ch.x;
+  vec3 o = clamp(vec3(r, (y - 0.2126 * r - 0.0722 * b) / 0.7152, b), 0.0, 1.0);
+  float a = c.a * keep;
+  color = vec4(o * a, a);
+}`,
 }
 
 const MESH_VERTEX = `#version 300 es
@@ -250,7 +721,21 @@ void main() {
 const MESH_FRAGMENT = `${HEAD}
 uniform sampler2D image;
 uniform float opacity;
-void main() { color = texture(image, uv) * opacity; }`
+uniform vec3 tint;
+uniform int normalMode;
+uniform vec4 axes;
+uniform float flip;
+void main() {
+  vec4 c = texture(image, uv);
+  if (normalMode == 1 && c.a > 0.0) {
+    // A normal map turns its normals with the picture's axes, as lighting reads them on screen.
+    vec2 n = (c.rgb / c.a).xy * 2.0 - 1.0;
+    n.y *= flip;
+    vec2 t = vec2(axes.x * n.x + axes.z * n.y, axes.y * n.x + axes.w * n.y);
+    c.rg = (vec2(t.x, t.y * flip) * 0.5 + 0.5) * c.a;
+  }
+  color = vec4(c.rgb * tint, c.a) * opacity;
+}`
 
 // Each copy is its STRIDE numbers: x, y, rotation, scale x, scale y, opacity, colour index.
 const INSTANCE_VERTEX = `#version 300 es
@@ -379,38 +864,6 @@ function uniformDefaults(source) {
   return out
 }
 
-/**
- * The bounds of a path's points and control points, which hold the whole curve.
- * @param {Path} path
- * @returns {[number, number, number, number] | null}
- */
-function pathBounds(path) {
-  let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
-  const add = (/** @type {number} */ x, /** @type {number} */ y) => {
-    x0 = Math.min(x0, x)
-    y0 = Math.min(y0, y)
-    x1 = Math.max(x1, x)
-    y1 = Math.max(y1, y)
-  }
-  const round = (/** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ r) => {
-    add(x - r, y - r)
-    add(x + r, y + r)
-  }
-  path.replay({
-    moveTo: add,
-    lineTo: add,
-    bezierCurveTo: (ax, ay, bx, by, x, y) => (add(ax, ay), add(bx, by), add(x, y)),
-    quadraticCurveTo: (ax, ay, x, y) => (add(ax, ay), add(x, y)),
-    arc: (x, y, r) => round(x, y, r),
-    arcTo: (ax, ay, bx, by) => (add(ax, ay), add(bx, by)),
-    ellipse: (x, y, rx, ry) => round(x, y, Math.max(rx, ry)),
-    rect: (x, y, w, h) => (add(x, y), add(x + w, y + h)),
-    roundRect: (x, y, w, h) => (add(x, y), add(x + w, y + h)),
-    closePath: () => {},
-  })
-  return x0 <= x1 ? [x0, y0, x1, y1] : null
-}
-
 /** How much a matrix stretches its longest axis. @param {Matrix} m */
 const stretch = m => Math.max(Math.hypot(m[0], m[1]), Math.hypot(m[2], m[3]))
 
@@ -492,7 +945,8 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
     for (let i = 0; i < count; i++) {
       const info = /** @type {WebGLActiveInfo} */ (gl.getActiveUniform(program, i))
       const loc = gl.getUniformLocation(program, info.name)
-      if (loc) uniforms.set(info.name, { loc, type: info.type })
+      // An array reports its first element, as name[0]; values for it go to the whole array.
+      if (loc) uniforms.set(info.name.replace(/\[0\]$/, ''), { loc, type: info.type })
     }
     return { program, uniforms, defaults: uniformDefaults(fragment) }
   }
@@ -536,7 +990,7 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
       if (!u) continue
       if (value !== null && typeof value === 'object' && 'tex' in value) {
         gl.activeTexture(gl.TEXTURE0 + unit)
-        gl.bindTexture(gl.TEXTURE_2D, /** @type {Target} */ (value).tex)
+        gl.bindTexture(u.type === gl.SAMPLER_3D ? gl.TEXTURE_3D : gl.TEXTURE_2D, /** @type {Target} */ (value).tex)
         gl.uniform1i(u.loc, unit++)
         continue
       }
@@ -547,6 +1001,7 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
         case gl.FLOAT_VEC3: gl.uniform3fv(u.loc, v); break
         case gl.FLOAT_VEC4: gl.uniform4fv(u.loc, v); break
         case gl.FLOAT_MAT3: gl.uniformMatrix3fv(u.loc, false, v); break
+        case gl.FLOAT_MAT4: gl.uniformMatrix4fv(u.loc, false, v); break
         case gl.UNSIGNED_INT: gl.uniform1ui(u.loc, v); break
         case gl.INT_VEC2: case gl.BOOL_VEC2: gl.uniform2iv(u.loc, v); break
         case gl.INT_VEC3: case gl.BOOL_VEC3: gl.uniform3iv(u.loc, v); break
@@ -824,7 +1279,7 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
       replace(content, shader('matte'), { mask: mask.t, mode: MATTES.indexOf(layer.matte.mode) })
       release(mask.t)
     }
-    for (const effect of layer.effects ?? []) applyEffect(content, effect, layer.t ?? 0)
+    for (const effect of layer.effects ?? []) applyEffect(content, effect, layer.t ?? 0, slot)
     composite(slot, content.t, layer.opacity, layer.blend)
     release(content.t)
   }
@@ -882,10 +1337,215 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
     return c
   }
 
-  /** @param {Slot} content @param {ResolvedEffect} effect @param {number} t */
-  function applyEffect(content, effect, t) {
+  // While a lighting effect draws its normal map, pictures turn their normals with them; null otherwise.
+  /** @type {{ flipY: boolean } | null} */
+  let normalMode = null
+
+  // Shadow maps for lighting: RAYS by MAX_LIGHTS bytes, kept for the renderer's life.
+  /** @type {Target | null} */
+  let shadowTarget = null
+  function makeShadowTarget() {
+    const tex = /** @type {WebGLTexture} */ (gl.createTexture())
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, RAYS, MAX_LIGHTS)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    const fbo = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+    ownedTextures.push(tex)
+    return { tex, fbo, w: RAYS, h: MAX_LIGHTS }
+  }
+
+  // One 256 by 1 float texture, refilled for each table effect; 3D LUTs are kept per cube while the cube lives.
+  /** @type {WebGLTexture | null} */
+  let tableTexture = null
+  /** @type {WeakMap<object, WebGLTexture>} */
+  const cubeTextures = new WeakMap()
+  /** @type {WebGLTexture[]} */
+  const ownedTextures = []
+
+  /** @param {Float32Array} tables */
+  function tablesTarget(tables) {
+    if (!tableTexture) {
+      tableTexture = /** @type {WebGLTexture} */ (gl.createTexture())
+      gl.bindTexture(gl.TEXTURE_2D, tableTexture)
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 256, 1)
+      // Float textures cannot be filtered, and texelFetch still needs a texture that is complete without mipmaps.
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+      ownedTextures.push(tableTexture)
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tableTexture)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.FLOAT, tables)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+    return { tex: tableTexture }
+  }
+
+  /** @param {import('./grade.js').Cube} cube */
+  function cubeTarget(cube) {
+    let tex = cubeTextures.get(cube)
+    if (!tex) {
+      tex = /** @type {WebGLTexture} */ (gl.createTexture())
+      gl.bindTexture(gl.TEXTURE_3D, tex)
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      for (const wrap of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, wrap, gl.CLAMP_TO_EDGE)
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, cube.size, cube.size, cube.size, 0, gl.RGB, gl.FLOAT, cube.data)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+      cubeTextures.set(cube, tex)
+      ownedTextures.push(tex)
+    }
+    return { tex }
+  }
+
+  /**
+   * @param {Slot} content @param {ResolvedEffect} effect @param {number} t
+   * @param {Slot} backdrop What the layer is drawn onto, for light wrap.
+   */
+  function applyEffect(content, effect, t, backdrop) {
     const size = [width, height]
+    if (MATRIX_EFFECTS.has(effect.type)) {
+      const m = colorMatrix(effect)
+      // Column by column, as GLSL reads a mat4.
+      const columns = [0, 1, 2, 3].flatMap(col => [m[col], m[5 + col], m[10 + col], m[15 + col]])
+      replace(content, shader('colorMatrix'), { m: columns, offset: [m[4], m[9], m[14], m[19]] })
+      return
+    }
+    if (TABLE_EFFECTS.has(effect.type)) {
+      replace(content, shader('tables'), { table: tablesTarget(channelTables(effect)) })
+      return
+    }
     switch (effect.type) {
+      case 'lut': {
+        const cube = /** @type {import('./grade.js').Cube} */ (effect.cube)
+        if (cube.type === '1d') replace(content, shader('tables'), { table: tablesTarget(cubeTables(cube, effect.amount)) })
+        else replace(content, shader('cube'), { cube: cubeTarget(cube), lo: cube.min, hi: cube.max, size: cube.size, amount: effect.amount })
+        break
+      }
+      case 'chromaKey': {
+        const key = keyOf(effect)
+        replace(content, shader('chromaKey'), {
+          keyChroma: [key.cb, key.cr], dir: key.dir, len: key.len, tolerance: key.tolerance, softness: key.softness, spill: key.spill,
+        })
+        break
+      }
+      case 'lighting': {
+        const setup = lightingOf(effect, scale)
+        const full = [width, height]
+        /** @type {Target | null} */
+        let heightMap = null
+        if (setup.bevel > 0 && setup.depth > 0) {
+          heightMap = acquire()
+          pass(shader('shadowShape'), heightMap, { src: content.t, size, inv: [1, 0, 0, 0, 1, 0, 0, 0, 1] })
+          for (const r of boxRadii(setup.bevel)) {
+            if (r < 1) continue
+            for (const dir of [[1, 0], [0, 1]]) {
+              const next = acquire()
+              pass(shader('box'), next, { src: heightMap, dir, full, r })
+              release(heightMap)
+              heightMap = next
+            }
+          }
+        }
+        /** @param {unknown} items */
+        const drawn = items => {
+          if (!Array.isArray(items)) return null
+          const slot = { t: cleared() }
+          drawList(items, slot)
+          return slot.t
+        }
+        normalMode = { flipY: setup.flipY }
+        let normalMap = null
+        try {
+          normalMap = drawn(effect.normals)
+        } finally {
+          normalMode = null
+        }
+        const occ = drawn(effect.occluders)
+        // Lights as four vec4s each: position and type, colour and nothing, direction, elevation and radius, cone.
+        const A = new Float32Array(MAX_LIGHTS * 4)
+        const B = new Float32Array(MAX_LIGHTS * 4)
+        const C = new Float32Array(MAX_LIGHTS * 4)
+        const D = new Float32Array(MAX_LIGHTS * 4)
+        setup.lights.forEach((l, k) => {
+          A.set([l.x, l.y, l.z, l.type], k * 4)
+          B.set([...l.color, 0], k * 4)
+          C.set([l.dx, l.dy, l.elevation, l.radius], k * 4)
+          D.set([l.cosOuter, l.cosInner, 0, 0], k * 4)
+        })
+        if (occ) {
+          shadowTarget ??= makeShadowTarget()
+          pass(shader('shadowMaps'), shadowTarget, { occ, lightA: A, lightC: C, full })
+        }
+        replace(content, shader('lighting'), {
+          heightMap: heightMap ?? content.t, normalMap: normalMap ?? content.t, occ: occ ?? content.t, shadows: shadowTarget ?? content.t,
+          lightA: A, lightB: B, lightC: C, lightD: D, count: setup.lights.length, full,
+          hasHeight: heightMap ? 1 : 0, hasNormals: normalMap ? 1 : 0, hasOcc: occ ? 1 : 0, flipY: setup.flipY ? 1 : 0,
+          ambient: setup.ambient, lift: setup.bevel * setup.depth, specular: setup.specular, shininess: setup.shininess, softness: setup.softness,
+        })
+        for (const t of [heightMap, normalMap, occ]) if (t) release(t)
+        break
+      }
+      case 'distort': {
+        const { packed, count } = packWarps(effect.warps, scale)
+        if (count > 0) replace(content, shader('distort'), { W: packed, count, size })
+        break
+      }
+      case 'cornerPin': {
+        const inv = pinInverse(effect, scale, sceneSize)
+        const box = (effect.box ?? [0, 0, sceneSize[0], sceneSize[1]]).map((/** @type {number} */ v) => v * scale)
+        // Column by column, as GLSL reads a mat3.
+        replace(content, shader('cornerPin'), { inv: [inv[0], inv[3], inv[6], inv[1], inv[4], inv[7], inv[2], inv[5], inv[8]], box, size })
+        break
+      }
+      case 'lightWrap': {
+        const behind = blurred(backdrop.t, effect.radius * scale)
+        const soft = blurred(content.t, effect.radius * scale)
+        replace(content, shader('lightWrap'), { behind, soft, amount: effect.amount })
+        release(behind)
+        release(soft)
+        break
+      }
+      case 'pixelate': {
+        const block = Math.max(1, Math.round(effect.size * scale))
+        const cells = [Math.ceil(width / block), Math.ceil(height / block)]
+        const means = acquire(cells[0], cells[1])
+        pass(shader('blockMean'), means, { src: content.t, block, full: [width, height], cells })
+        replace(content, shader('blockShow'), { means, block, full: [width, height], cells })
+        release(means)
+        break
+      }
+      case 'dither': {
+        const d = ditherOf(effect)
+        replace(content, shader('dither'), {
+          n: d.matrix, levels: d.levels, count: d.lab ? d.lab.length : 0, height, amount: d.amount, spread: d.spread,
+          cell: Math.max(1, effect.size * scale), lab: (d.lab ?? [[0, 0, 0]]).flat(), rgb: (d.rgb ?? [[0, 0, 0]]).flat(),
+        })
+        break
+      }
+      case 'shadow':
+      case 'innerShadow': {
+        const m = effect.type === 'shadow' ? shadowMatrix(effect) : [1, 0, 0, 1, effect.x, effect.y]
+        const det = m[0] * m[3] - m[1] * m[2]
+        if (det === 0) break
+        // The inverse of the map in canvas px, column by column for GLSL.
+        const [a, b, c, d] = [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det]
+        const [e, f] = [m[4] * scale, m[5] * scale]
+        const mask = acquire()
+        pass(shader('shadowShape'), mask, { src: content.t, size, inv: [a, b, 0, c, d, 0, -(a * e + c * f), -(b * e + d * f), 1] })
+        const soft = blurred(mask, effect.blur * scale)
+        release(mask)
+        const values = { mask: soft, tint: rgba(effect.color), spread: effect.spread }
+        if (effect.type === 'shadow') replace(content, shader('shadowUnder'), values)
+        else replace(content, shader('innerShadow'), { ...values, mode: Math.max(0, MODES.indexOf(effect.blend)) })
+        release(soft)
+        break
+      }
       case 'blur': {
         const b = blurred(content.t, effect.radius * scale)
         release(content.t)
@@ -1020,7 +1680,7 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
   /**
    * Textured triangles in an item's space: points as x, y pairs, uvs as the matching texture px.
    * @param {Slot} slot
-   * @param {{ matrix: Matrix, opacity: number, blend?: string, smooth?: false }} item
+   * @param {{ matrix: Matrix, opacity: number, blend?: string, smooth?: false, tint?: string }} item
    * @param {{ tex: WebGLTexture, w: number, h: number }} texture
    * @param {ArrayLike<number>} points @param {WebGLBuffer} uvs @param {Index} index
    */
@@ -1039,7 +1699,16 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
       gl.activeTexture(gl.TEXTURE0 + IMAGE_UNIT)
       gl.bindTexture(gl.TEXTURE_2D, texture.tex)
       gl.bindSampler(IMAGE_UNIT, item.smooth === false ? sharp : smooth)
-      use(shader('mesh'), { matrix: clipMatrix(item.matrix), imageSize: [texture.w, texture.h], opacity: item.opacity, image: IMAGE_UNIT })
+      // The tint's alpha is how much of it applies: premultiplied, 1 - a + c is mix(1, colour, a).
+      const c = item.tint === undefined ? null : rgba(item.tint)
+      const tint = c ? [1 - c[3] + c[0], 1 - c[3] + c[1], 1 - c[3] + c[2]] : [1, 1, 1]
+      const m = item.matrix
+      const xl = Math.hypot(m[0], m[1]) || 1
+      const yl = Math.hypot(m[2], m[3]) || 1
+      use(shader('mesh'), {
+        matrix: clipMatrix(item.matrix), imageSize: [texture.w, texture.h], opacity: item.opacity, image: IMAGE_UNIT, tint,
+        normalMode: normalMode ? 1 : 0, axes: [m[0] / xl, m[1] / xl, m[2] / yl, m[3] / yl], flip: normalMode?.flipY ? -1 : 1,
+      })
       gl.bindVertexArray(meshVao)
       gl.drawElements(gl.TRIANGLES, index.count, index.type, 0)
       gl.bindVertexArray(null)
@@ -1266,6 +1935,11 @@ export function webgl2(canvas, { scale = 1, preserveDrawingBuffer = false } = {}
     transitions.clear()
     for (const b of ownedBuffers) gl.deleteBuffer(b)
     ownedBuffers.length = 0
+    for (const tex of ownedTextures) gl.deleteTexture(tex)
+    ownedTextures.length = 0
+    tableTexture = null
+    if (shadowTarget) gl.deleteFramebuffer(shadowTarget.fbo)
+    shadowTarget = null
     gl.deleteVertexArray(meshVao)
     gl.deleteVertexArray(instanceVao)
     gl.deleteSampler(smooth)

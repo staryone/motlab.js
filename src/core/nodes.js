@@ -44,8 +44,10 @@
  *   drawn itself.
  * @property {Value<boolean>} [isolate] Composites the children as one layer, so opacity and blend apply to the whole.
  * @property {Value<number>} [time] Remaps time for the children: they see time(t) instead of t, as a precomp does.
- * @property {{ samples?: number, shutter?: number }} [motionBlur] Averages `samples` (default 8) moments across
- *   `shutter` seconds (default 1/60) centred on t, including the group's own motion.
+ * @property {{ samples?: number | 'auto', shutter?: number, max?: number, step?: number }} [motionBlur] Averages
+ *   `samples` (default 8) moments across `shutter` seconds (default 1/60) centred on t, including the group's own
+ *   motion. 'auto' takes as many as the fastest point needs for a sample every `step` px (default 2), up to `max`
+ *   (default 32), and none while nothing moves.
  * @property {Value<ReadonlyArray<Effect>>} [effects] Image effects applied to the group as one layer, in order, such
  *   as those the fx addon builds.
  */
@@ -58,7 +60,14 @@
 /**
  * Effect types and their parameters' defaults. Sizes are scene px. blur softens; glow adds a blurred copy of what is
  * brighter than `threshold`; diffusion is the soft bloom of anime photography (satsuei); grain adds film noise;
- * para lays a gradient over the layer with a blend mode, inside its shape; vignette darkens toward the edges.
+ * para lays a gradient over the layer with a blend mode, inside its shape; vignette darkens toward the edges. The
+ * colour effects (levels to chromaKey) change colour that is not premultiplied, so edges keep their shape. shadow lays
+ * the layer's shape under it, moved, blurred and coloured, and can be squashed or slanted around `origin` onto a
+ * floor; innerShadow shades the inside of the shape along the edges the offset uncovers. pixelate averages blocks of
+ * `size` px from the frame's top left; dither quantizes to a palette or to `levels` per channel through a Bayer matrix.
+ * lighting lights the layer as a surface: lights, an ambient colour, a bevel or normal map, and shadows from occluders.
+ * distort moves pixels (ripples, shockwaves, bulges, swirls, pushes, cracks); cornerPin lays the layer's `box` onto four corners
+ * in perspective; lightWrap spills the blurred backdrop over the layer's edges.
  */
 export const EFFECTS = Object.freeze({
   blur: Object.freeze({ radius: 4 }),
@@ -67,6 +76,25 @@ export const EFFECTS = Object.freeze({
   grain: Object.freeze({ amount: 0.08, size: 1.5, seed: 0 }),
   para: Object.freeze({ from: 'rgba(255, 255, 255, 0.5)', to: 'rgba(255, 255, 255, 0)', angle: 90, blend: 'screen', opacity: 1 }),
   vignette: Object.freeze({ strength: 0.4, radius: 0.7 }),
+  levels: Object.freeze({ black: 0, white: 1, gamma: 1, outBlack: 0, outWhite: 1 }),
+  curves: Object.freeze({ points: null, red: null, green: null, blue: null }),
+  adjust: Object.freeze({ exposure: 0, contrast: 1, brightness: 0, saturation: 1, hue: 0 }),
+  tint: Object.freeze({ black: '#000000', white: '#ffffff', amount: 1 }),
+  colorize: Object.freeze({ multiply: '#ffffff', screen: '#000000' }),
+  colorMatrix: Object.freeze({ values: Object.freeze([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]) }),
+  lut: Object.freeze({ cube: null, amount: 1 }),
+  chromaKey: Object.freeze({ color: '#00b140', tolerance: 0.3, softness: 0.3, spill: 0.6 }),
+  shadow: Object.freeze({ x: 0, y: 8, blur: 12, spread: 0, color: 'rgba(0, 0, 0, 0.5)', scale: 1, skew: 0, origin: Object.freeze([0, 0]) }),
+  innerShadow: Object.freeze({ x: 4, y: 4, blur: 6, spread: 0, color: 'rgba(0, 0, 0, 0.5)', blend: 'multiply' }),
+  pixelate: Object.freeze({ size: 4 }),
+  dither: Object.freeze({ palette: null, levels: 4, size: 1, amount: 1, matrix: 4 }),
+  lighting: Object.freeze({
+    lights: Object.freeze([]), ambient: '#1e1e28', bevel: 6, depth: 1, normals: null, normalY: 'up', specular: 0, shininess: 24,
+    occluders: null, softness: 0.3,
+  }),
+  distort: Object.freeze({ warps: Object.freeze([]) }),
+  cornerPin: Object.freeze({ to: null, box: null }),
+  lightWrap: Object.freeze({ radius: 12, amount: 0.6 }),
 })
 
 /** Built-in transitions; a transition can also run GLSL written for gl-transitions. */
@@ -116,9 +144,10 @@ export const TRANSITIONS = Object.freeze(['fade', 'wipe', 'slide', 'circle', 'zo
  */
 /**
  * @typedef {CommonProps & { src: Value<string>, w?: Value<number>, h?: Value<number>,
- *   crop?: Value<readonly [number, number, number, number]>, smooth?: Value<boolean> }} ImageProps
+ *   crop?: Value<readonly [number, number, number, number]>, smooth?: Value<boolean>, tint?: Value<string> }} ImageProps
  * crop is [x, y, w, h] of the source image to draw, for sprite sheets; w and h default to the crop's size. smooth: false
- * keeps pixel art sharp when scaled.
+ * keeps pixel art sharp when scaled. tint multiplies the picture's colours by a CSS colour, as Pixi's and Spine's tint
+ * do, for a hit flash or a darker copy without a layer.
  */
 
 /**
@@ -160,9 +189,9 @@ export const KIND_PROPS = Object.freeze({
   rect: ['w', 'h', 'radius', ...STYLE],
   ellipse: ['w', 'h', ...STYLE],
   text: ['text', 'font', 'align', 'baseline', 'fill', 'stroke', 'strokeWidth', 'lineHeight', 'width', 'split', 'perUnit'],
-  image: ['src', 'w', 'h', 'crop', 'smooth'],
+  image: ['src', 'w', 'h', 'crop', 'smooth', 'tint'],
   video: ['src', 'time', 'w', 'h', 'crop', 'smooth'],
-  mesh: ['src', 'points', 'uvs', 'triangles', 'smooth'],
+  mesh: ['src', 'points', 'uvs', 'triangles', 'smooth', 'tint'],
   transition: ['progress', 'effect', 'params', 'box'],
   draw: ['draw'],
   instances: ['base', 'data', 'colors'],
@@ -204,9 +233,11 @@ export function checkProps(kind, props) {
     }
   }
   if (motionBlur !== undefined) {
-    const { samples = 8, shutter = 1 / 60 } = motionBlur ?? {}
-    if (!Number.isInteger(samples) || samples < 2) throw new RangeError(`${kind}: motionBlur samples must be a whole number of 2 or more`)
+    const { samples = 8, shutter = 1 / 60, max = 32, step = 2 } = motionBlur ?? {}
+    if (samples !== 'auto' && (!Number.isInteger(samples) || samples < 2)) throw new RangeError(`${kind}: motionBlur samples must be 'auto' or a whole number of 2 or more`)
     if (!(shutter >= 0)) throw new RangeError(`${kind}: motionBlur shutter must be 0 or more seconds`)
+    if (!Number.isInteger(max) || max < 2) throw new RangeError(`${kind}: motionBlur max must be a whole number of 2 or more`)
+    if (!(step > 0)) throw new RangeError(`${kind}: motionBlur step must be above 0 px`)
   }
   if (kind === 'instances' && !(isNode(props.base) && INSTANCE_BASES.includes(props.base.kind))) {
     throw new TypeError(`instances: base must be a ${INSTANCE_BASES.join(', ')} node`)
@@ -264,7 +295,7 @@ export const image = props => Object.freeze({ kind: 'image', props: checkProps('
 
 /**
  * @typedef {CommonProps & { src: Value<string>, points: Value<ArrayLike<number>>, uvs: ArrayLike<number>,
- *   triangles: ArrayLike<number>, smooth?: Value<boolean> }} MeshProps
+ *   triangles: ArrayLike<number>, smooth?: Value<boolean>, tint?: Value<string> }} MeshProps
  * points are the vertices as x, y pairs in node space, uvs the matching places in the image in px, and triangles
  * three vertex indices each. Moving the points bends the image, as an ArtMesh in Live2D or a mesh in Spine does.
  */

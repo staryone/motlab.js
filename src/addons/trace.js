@@ -3,6 +3,7 @@
 // ordinary paths, so a traced drawing moves, recolours and draws like any other node.
 import { path } from '../core/path.js'
 import { group, shape } from '../core/nodes.js'
+import { parse, toOklab } from './color.js'
 
 /**
  * @template T
@@ -28,8 +29,10 @@ import { group, shape } from '../core/nodes.js'
  * @property {number} width
  * @property {number} height
  * @property {Path} lines The ink as filled outlines, in image px.
+ * @property {Readonly<Record<string, Path>>} colorLines Each colour line's outlines by its name, in image px.
  * @property {readonly Region[]} regions
- * @property {(x: number, y: number) => number} regionAt The area under a point, or -1 on a line.
+ * @property {(x: number, y: number) => number} regionAt The area under a point, or -1 on a line of ink. A colour line
+ *   belongs to the area nearest each of its pixels, since the areas' paint covers it.
  * @property {(areas: ReadonlyArray<number | readonly [number, number]>, options?: { trap?: number }) => Path} fill
  *   One path covering areas given by id or by a point inside, grown under the lines by `trap` px (default 1.5,
  *   rounded to whole px) so no paper shows between colour and ink.
@@ -42,27 +45,60 @@ import { group, shape } from '../core/nodes.js'
 /**
  * Traces scanned or drawn line art.
  * @param {Pixels} image
- * @param {{ threshold?: number, speck?: number, close?: number, tolerance?: number, corner?: number }} [options]
+ * @param {{ threshold?: number, speck?: number, close?: number, tolerance?: number, corner?: number,
+ *   colorLines?: Record<string, string>, colorThreshold?: number, hue?: number }} [options]
  *   threshold (0..1, default 0.5) is the lightness below which a pixel is ink; specks of ink smaller than `speck` px
  *   (default 8) are dust and dropped. close (px, default 0) seals gaps in the lines that narrow when finding areas.
  *   tolerance (px, default 0.35) is how far the outline may stray from the traced edge to save points, and corner
  *   (degrees, default 60) is the turn above which the outline keeps a sharp corner instead of a curve.
+ *   colorLines names coloured pencil lines by their colour, as ink-and-paint marks where shadow and highlight meet
+ *   (such as { shadow: '#e0392b', highlight: '#2f6fdf' }): they split areas like ink but are not ink, and the paint on
+ *   both sides meets under them. A pixel is on one when its hue is within `hue` degrees (default 40) of the line's and
+ *   it is darker than `colorThreshold` (0..1, default 0.85), so pale construction lines stay out.
  * @returns {Traced}
  */
-export function trace(image, { threshold = 0.5, speck = 8, close = 0, tolerance = 0.35, corner = 60 } = {}) {
+export function trace(image, { threshold = 0.5, speck = 8, close = 0, tolerance = 0.35, corner = 60, colorLines = {}, colorThreshold = 0.85, hue = 40 } = {}) {
   const { width: W, height: H, data } = image ?? {}
   if (!(Number.isInteger(W) && W > 0 && Number.isInteger(H) && H > 0) || !data || data.length < W * H * 4) {
     throw new TypeError('trace: image must be RGBA pixels { width, height, data }, as from getImageData')
   }
   if (!(threshold > 0 && threshold < 1)) throw new RangeError(`trace: threshold must be between 0 and 1, got ${threshold}`)
+  const named = Object.entries(colorLines).map(([name, css]) => {
+    const [, a, b] = toOklab(parse(css))
+    if (Math.hypot(a, b) < 0.05) throw new RangeError(`trace: colour line "${name}" (${css}) has too little colour to tell from ink`)
+    return { name, hue: Math.atan2(b, a) }
+  })
+  const hueLimit = (hue * Math.PI) / 180
 
-  // Lightness over white paper: 0 is ink, 1 is paper, and transparent pixels count as paper.
+  // Lightness over white paper: 0 is ink, 1 is paper, and transparent pixels count as paper. Pixels of a colour line
+  // are marked with its number from 1 and are neither ink nor paper.
   const light = new Float32Array(W * H)
   const ink = new Uint8Array(W * H)
+  const coloured = new Uint8Array(W * H)
   for (let i = 0; i < W * H; i++) {
     const a = data[i * 4 + 3] / 255
     const luma = (0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2]) / 255
     light[i] = 1 - a * (1 - luma)
+    if (named.length > 0 && a > 0 && light[i] < colorThreshold) {
+      const [, la, lb] = toOklab([data[i * 4] / 255, data[i * 4 + 1] / 255, data[i * 4 + 2] / 255, 1])
+      if (Math.hypot(la, lb) > 0.04) {
+        const h = Math.atan2(lb, la)
+        let best = 0
+        let gap = hueLimit
+        named.forEach((line, k) => {
+          const d = Math.abs(((h - line.hue + 3 * Math.PI) % (2 * Math.PI)) - Math.PI)
+          if (d <= gap) {
+            gap = d
+            best = k + 1
+          }
+        })
+        if (best > 0) {
+          coloured[i] = best
+          light[i] = 1
+          continue
+        }
+      }
+    }
     ink[i] = light[i] < threshold ? 1 : 0
   }
   const dust = components(ink, W, H, 1, true)
@@ -84,10 +120,22 @@ export function trace(image, { threshold = 0.5, speck = 8, close = 0, tolerance 
 
   const cornerCos = Math.cos((corner * Math.PI) / 180)
   const lines = toPath(contours(light, W, H, threshold), tolerance, cornerCos)
+  /** @type {Record<string, Path>} */
+  const colorPaths = {}
+  named.forEach((line, k) => {
+    const field = new Float32Array(W * H)
+    for (let i = 0; i < W * H; i++) field[i] = coloured[i] === k + 1 ? 0 : 1
+    colorPaths[line.name] = toPath(contours(field, W, H, 0.5), tolerance, cornerCos)
+  })
 
-  // Areas are the paper between lines, found after thickening the ink by `close` px so small gaps do not leak.
-  const sealed = close > 0 ? dilate(ink, W, H, close) : ink
+  // Areas are the paper between lines of ink and colour, found after thickening them by `close` px so small gaps do
+  // not leak.
+  const walls = named.length > 0 ? ink.map((v, i) => (v || coloured[i] ? 1 : 0)) : ink
+  const sealed = close > 0 ? dilate(walls, W, H, close) : walls
   const paper = components(sealed, W, H, 0, false)
+  // Each colour line pixel, and each paper pixel the sealing covered, goes to the nearest area, spreading from all of
+  // them at once, so the paint on either side of a colour line meets in its middle.
+  if (named.length > 0 || close > 0) claim(paper.labels, ink, W, H)
   /** @type {Region[]} */
   const regions = paper.sizes.map((area, id) => Object.freeze({
     id,
@@ -101,7 +149,7 @@ export function trace(image, { threshold = 0.5, speck = 8, close = 0, tolerance 
   const regionAt = (x, y) => {
     const px = Math.floor(x)
     const py = Math.floor(y)
-    if (!(px >= 0 && px < W && py >= 0 && py < H)) return -1
+    if (!(px >= 0 && px < W && py >= 0 && py < H) || ink[py * W + px]) return -1
     return paper.labels[py * W + px]
   }
 
@@ -159,6 +207,7 @@ export function trace(image, { threshold = 0.5, speck = 8, close = 0, tolerance 
     width: W,
     height: H,
     lines,
+    colorLines: Object.freeze(colorPaths),
     regions: Object.freeze(regions),
     regionAt,
     fill,
@@ -224,6 +273,27 @@ function components(mask, W, H, value, eight) {
     box.push(x0, y0, x1, y1)
   }
   return { labels, sizes, first, box }
+}
+
+/**
+ * Gives every unlabelled pixel that is not ink the label of the nearest labelled pixel, by a breadth-first spread from
+ * all labelled pixels at once over four neighbours; ties go to the area met first in reading order.
+ * @param {Int32Array} labels Changed in place. @param {Uint8Array} ink @param {number} W @param {number} H
+ */
+function claim(labels, ink, W, H) {
+  const queue = new Int32Array(W * H)
+  let head = 0
+  let tail = 0
+  for (let i = 0; i < W * H; i++) if (labels[i] >= 0) queue[tail++] = i
+  while (head < tail) {
+    const i = queue[head++]
+    const x = i % W
+    for (const n of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i - W, i + W]) {
+      if (n < 0 || n >= W * H || labels[n] >= 0 || ink[n]) continue
+      labels[n] = labels[i]
+      queue[tail++] = n
+    }
+  }
 }
 
 /** Whether component `id` reaches the image's edge. @param {number[]} box @param {number} id @param {number} W @param {number} H */

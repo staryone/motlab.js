@@ -118,3 +118,32 @@ test('trace explains bad input and points off the areas', () => {
   assert.throws(() => art.node({ fills: { skin: [[40, 20]] } }), /fill "skin" point \(40, 20\)/)
   assert.deepEqual(art.fill([]).data, [])
 })
+
+test('colour lines split areas without being ink, and their pixels go to the nearest area', () => {
+  // A black ring around (40, 40), a red pencil line across its inside, and a pale blue construction line.
+  const W = 80
+  const H = 80
+  const data = new Uint8ClampedArray(W * H * 4)
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const r = Math.hypot(x + 0.5 - 40, y + 0.5 - 40)
+      let px = [255, 255, 255]
+      if (Math.abs(y + 0.5 - 30) < 3) px = [205, 225, 245]
+      if (r < 27 && Math.abs(x + y + 1 - 80) < 2) px = [225, 50, 40]
+      if (Math.abs(r - 28) < 2) px = [0, 0, 0]
+      data.set([...px, 255], (y * W + x) * 4)
+    }
+  }
+  const t = trace({ width: W, height: H, data }, { colorLines: { shadow: '#e0392b' } })
+  const above = t.regionAt(30, 30)
+  const below = t.regionAt(50, 50)
+  assert.ok(above >= 0 && below >= 0 && above !== below, 'the red line splits the inside in two')
+  assert.equal(t.regionAt(40, 40) === above || t.regionAt(40, 40) === below, true, 'a red pixel belongs to one side')
+  assert.equal(t.regionAt(40, 12), -1, 'the black ring is still ink')
+  assert.equal(t.regionAt(20, 30), above, 'the pale construction line is paper')
+  assert.ok(outlines(t.colorLines.shadow).length > 0, 'the red line is traced on its own')
+  // Without colour lines the red counts as ink, so it still splits, but it is drawn as a line.
+  const plain = trace({ width: W, height: H, data })
+  assert.equal(plain.regionAt(40, 40), -1)
+  assert.throws(() => trace({ width: W, height: H, data }, { colorLines: { grey: '#777777' } }), /too little colour/)
+})

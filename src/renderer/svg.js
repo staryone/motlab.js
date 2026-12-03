@@ -2,6 +2,11 @@ import { toSVG } from '../core/path.js'
 import { layoutText } from './text-layout.js'
 import { loadAssets, prepareVideos, videoFrame, videoItems } from './canvas2d.js'
 import { STRIDE } from '../core/nodes.js'
+import { parse } from '../addons/color.js'
+import { lightingOf } from './lighting.js'
+import { packWarps, warpAt } from './warp.js'
+import { homography, applyHomography } from '../addons/tracking.js'
+import { MATRIX_EFFECTS, TABLE_EFFECTS, colorMatrix, channelTables, cubeTables, sampleCube, keyOf, shadowMatrix, ditherOf } from './grade.js'
 
 /** @typedef {import('../core/scene.js').Scene} Scene */
 /** @typedef {import('../core/scene.js').DisplayItem} DisplayItem */
@@ -25,6 +30,8 @@ const NEUTRAL = { x: 0, y: 0, rotation: 0, scale: 1, opacity: 1, fill: undefined
 const ANCHOR = /** @type {Record<string, string>} */ ({ center: 'middle', right: 'end', end: 'end' })
 // Sets the alpha to 1 - alpha and the colour to white, which turns an alpha mask inside out.
 const INVERT_ALPHA = '0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 -1 1'
+// Black with the same alpha: the shape of what was drawn.
+const ALPHA_ONLY = '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0'
 let instances = 0
 
 /** @typedef {import('../core/scene.js').Matrix} Matrix */
@@ -193,13 +200,7 @@ export function svg(target) {
           wrapped.append(...group.childNodes)
           group.append(wrapped)
         }
-        if (item.effects) {
-          const filterId = nextId()
-          defs.append(effectFilter(filterId, item.effects, item.t ?? 0))
-          const filtered = el('g', { filter: `url(#${filterId})` })
-          filtered.append(...group.childNodes)
-          group.append(filtered)
-        }
+        if (item.effects) applyEffects(group, item.effects, item.t ?? 0, defs, nextId)
         parent.append(group)
         continue
       }
@@ -258,11 +259,12 @@ export function svg(target) {
           const img = images.get(item.src)
           if (!img) throw new Error(`svg: image "${item.src}" is not loaded; list it in the scene's assets.images`)
           const pixelated = item.smooth === false ? 'pixelated' : undefined
+          const filter = item.tint === undefined ? undefined : tintFilter(item.tint, defs, nextId)
           if (item.crop) {
             // A nested viewport shows only the cropped part of the source, stretched to w by h.
             const [sx, sy, sw, sh] = item.crop
             const box = el('svg', { viewBox: `${sx} ${sy} ${sw} ${sh}`, width: item.w ?? sw, height: item.h ?? sh, preserveAspectRatio: 'none' })
-            box.append(el('image', { href: img.src, width: img.naturalWidth, height: img.naturalHeight, 'image-rendering': pixelated }))
+            box.append(el('image', { href: img.src, width: img.naturalWidth, height: img.naturalHeight, 'image-rendering': pixelated, filter }))
             const holder = el('g', { transform, opacity: item.opacity, style: blend })
             holder.append(box)
             parent.append(holder)
@@ -277,6 +279,7 @@ export function svg(target) {
             'image-rendering': pixelated,
             opacity: item.opacity,
             style: blend,
+            filter,
           }))
           break
         }
@@ -305,7 +308,7 @@ export function svg(target) {
         case 'mesh': {
           const img = images.get(item.src)
           if (!img) throw new Error(`svg: image "${item.src}" is not loaded; list it in the scene's assets.images`)
-          const group = el('g', { transform, opacity: item.opacity, style: blend })
+          const group = el('g', { transform, opacity: item.opacity, style: blend, filter: item.tint === undefined ? undefined : tintFilter(item.tint, defs, nextId) })
           const { points: P, uvs: U, triangles: T } = item
           for (let k = 0; k < T.length; k += 3) {
             const [i, j, l] = [T[k] * 2, T[k + 1] * 2, T[k + 2] * 2]
@@ -369,14 +372,143 @@ export function svg(target) {
     }
   }
 
+  /** Filters for tints in the frame being drawn, by colour. @type {Map<string, string>} */
+  let tints = new Map()
+
+  /**
+   * A filter that multiplies colour by a tint whose alpha is how much of it applies, shared by every item with it.
+   * @param {string} tint @param {SVGElement} defs @param {() => string} nextId
+   */
+  function tintFilter(tint, defs, nextId) {
+    let id = tints.get(tint)
+    if (!id) {
+      id = nextId()
+      const [r, g, b, a] = parse(tint)
+      const k = [1 - a + r * a, 1 - a + g * a, 1 - a + b * a]
+      const filter = el('filter', { id, 'color-interpolation-filters': 'sRGB' })
+      filter.append(el('feColorMatrix', { type: 'matrix', values: `${k[0]} 0 0 0 0  0 ${k[1]} 0 0 0  0 0 ${k[2]} 0 0  0 0 0 1 0` }))
+      defs.append(filter)
+      tints.set(tint, id)
+    }
+    return `url(#${id})`
+  }
+
   /** @param {DisplayItem[]} list */
   function render(list) {
+    tints = new Map()
     let count = 0
     const nextId = () => `${prefix}-${++count}`
     const defs = el('defs')
     const content = el('g')
     draw(content, list, defs, nextId)
     target.replaceChildren(defs, content)
+  }
+
+  /**
+   * Wraps a layer's content in its effects. Each run of effects between shadows is one SVG filter. A filter cannot
+   * move pixels by a matrix, so a shadow repeats the content through a <use> with the shadow's transform, under a
+   * filter that blurs and colours it.
+   * @param {SVGElement} group @param {import('../core/scene.js').ResolvedEffect[]} effects @param {number} t
+   * @param {SVGElement} defs @param {() => string} nextId
+   */
+  function applyEffects(group, effects, t, defs, nextId) {
+    /** @type {import('../core/scene.js').ResolvedEffect[]} */
+    let run = []
+    const flush = () => {
+      if (run.length === 0) return
+      const filterId = nextId()
+      defs.append(effectFilter(filterId, run, t))
+      const filtered = el('g', { filter: `url(#${filterId})` })
+      filtered.append(...group.childNodes)
+      group.append(filtered)
+      run = []
+    }
+    for (const effect of effects) {
+      if (effect.type === 'cornerPin') {
+        flush()
+        pinned(group, effect, defs, nextId)
+        continue
+      }
+      if (effect.type !== 'shadow') {
+        run.push(effect)
+        continue
+      }
+      flush()
+      const id = nextId()
+      const content = el('g', { id })
+      content.append(...group.childNodes)
+      const filterId = nextId()
+      const filter = el('filter', { id: filterId, filterUnits: 'userSpaceOnUse', x: 0, y: 0, width: size[0], height: size[1], 'color-interpolation-filters': 'sRGB' })
+      filter.append(el('feGaussianBlur', { in: 'SourceAlpha', stdDeviation: effect.blur, result: 'b' }), spreadNode('b', effect.spread, 's'))
+      filter.append(el('feFlood', { 'flood-color': effect.color, result: 'f' }), el('feComposite', { in: 'f', in2: 's', operator: 'in' }))
+      defs.append(filter)
+      const shade = el('g', { filter: `url(#${filterId})` })
+      shade.append(el('use', { href: `#${id}`, transform: matrixAttr(shadowMatrix(effect)) }))
+      group.append(shade, content)
+    }
+    flush()
+  }
+
+  /**
+   * A corner pin as SVG: the content repeated through a grid of triangles, each mapped by the affine transform that
+   * takes its corners where the homography takes them, so the picture bends in perspective to within a fraction of a
+   * px. Triangles grow by half a unit so no seam shows between them.
+   * @param {SVGElement} group @param {import('../core/scene.js').ResolvedEffect} effect @param {SVGElement} defs
+   * @param {() => string} nextId
+   */
+  function pinned(group, effect, defs, nextId) {
+    const [bx, by, bw, bh] = effect.box ?? [0, 0, size[0], size[1]]
+    const to = /** @type {import('../addons/tracking.js').Quad} */ (effect.to.map((/** @type {number[]} */ p) => [p[0], p[1]]))
+    const h = homography([[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]], to)
+    const id = nextId()
+    const content = el('g', { id })
+    content.append(...group.childNodes)
+    const holder = el('defs')
+    holder.append(content)
+    group.append(holder)
+    const N = 8
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const src = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([u, v]) => [bx + (bw * u) / N, by + (bh * v) / N])
+        const dst = src.map(([x, y]) => applyHomography(h, x, y))
+        for (const [a, b, c] of [[0, 1, 2], [0, 2, 3]]) {
+          const [[u0, v0], [u1, v1], [u2, v2]] = [src[a], src[b], src[c]]
+          const [[x0, y0], [x1, y1], [x2, y2]] = [dst[a], dst[b], dst[c]]
+          const det = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)
+          if (det === 0) continue
+          const m = [
+            ((x1 - x0) * (v2 - v0) - (x2 - x0) * (v1 - v0)) / det,
+            ((y1 - y0) * (v2 - v0) - (y2 - y0) * (v1 - v0)) / det,
+            ((x2 - x0) * (u1 - u0) - (x1 - x0) * (u2 - u0)) / det,
+            ((y2 - y0) * (u1 - u0) - (y1 - y0) * (u2 - u0)) / det,
+          ]
+          m.push(x0 - m[0] * u0 - m[2] * v0, y0 - m[1] * u0 - m[3] * v0)
+          const cx = (x0 + x1 + x2) / 3
+          const cy = (y0 + y1 + y2) / 3
+          const grown = [[x0, y0], [x1, y1], [x2, y2]].map(([x, y]) => {
+            const len = Math.hypot(x - cx, y - cy) || 1
+            return `${x + ((x - cx) / len) * 0.5},${y + ((y - cy) / len) * 0.5}`
+          })
+          const clipId = nextId()
+          const clip = el('clipPath', { id: clipId })
+          clip.append(el('polygon', { points: grown.join(' ') }))
+          defs.append(clip)
+          const piece = el('g', { 'clip-path': `url(#${clipId})` })
+          piece.append(el('use', { href: `#${id}`, transform: matrixAttr(m) }))
+          group.append(piece)
+        }
+      }
+    }
+  }
+
+  /**
+   * An feComponentTransfer that pushes a blurred edge outward by spread, 0 to 1, as the other renderers' harden does.
+   * @param {string} input @param {number} spread @param {string} result
+   */
+  function spreadNode(input, spread, result) {
+    const node = el('feComponentTransfer', { in: input, result })
+    node.append(el('feFuncA', { type: 'linear', slope: spread >= 1 ? 1e6 : 1 / (1 - spread) }))
+    return node
   }
 
   /**
@@ -401,6 +533,14 @@ export function svg(target) {
         for (const channel of ['R', 'G', 'B', 'A']) node.append(el(`feFunc${channel}`, { type: 'linear', slope: amount }))
         return `${into}s`
       }
+      /** Tables from channelTables as an feComponentTransfer, which reads them between samples as the shader does. @param {Float32Array} tables */
+      const transfer = tables => {
+        const node = add('feComponentTransfer', { in: input, result: out })
+        ;['R', 'G', 'B'].forEach((channel, c) => {
+          const values = Array.from({ length: 256 }, (_, i) => Math.round(tables[i * 4 + c] * 1e5) / 1e5)
+          node.append(el(`feFunc${channel}`, { type: 'table', tableValues: values.join(' ') }))
+        })
+      }
       /** A picture of the whole frame from SVG markup, as filter input. @param {string} markup @param {string} name */
       const picture = (markup, name) => {
         const svgText = `<svg xmlns="${NS}" width="${size[0]}" height="${size[1]}">${markup}</svg>`
@@ -408,10 +548,175 @@ export function svg(target) {
         add('feComposite', { in: name, in2: input, operator: 'in', result: `${name}c` })
         return `${name}c`
       }
+      if (MATRIX_EFFECTS.has(effect.type)) {
+        add('feColorMatrix', { in: input, type: 'matrix', values: colorMatrix(effect).map(v => Math.round(v * 1e6) / 1e6).join(' '), result: out })
+        input = out
+        return
+      }
+      if (TABLE_EFFECTS.has(effect.type)) {
+        transfer(channelTables(effect))
+        input = out
+        return
+      }
       switch (effect.type) {
         case 'blur':
           add('feGaussianBlur', { in: input, stdDeviation: effect.radius, result: out })
           break
+        case 'lut': {
+          const cube = /** @type {import('./grade.js').Cube} */ (effect.cube)
+          if (cube.type === '1d') transfer(cubeTables(cube, effect.amount))
+          else {
+            // SVG filters have no 3D lookup, so the LUT's grey axis stands in for it: its tone curve per channel.
+            const tables = new Float32Array(256 * 4)
+            for (let i = 0; i < 256; i++) {
+              const v = i / 255
+              const g = sampleCube(cube, v, v, v)
+              for (let c = 0; c < 3; c++) tables[i * 4 + c] = Math.min(1, Math.max(0, v + (g[c] - v) * effect.amount))
+            }
+            transfer(tables)
+          }
+          break
+        }
+        case 'pixelate': {
+          // A filter cannot average a block, so each block takes the colour at its middle: dots tiled one per block,
+          // cut from the graphic, then grown back to blocks.
+          const b = Math.max(1, effect.size)
+          add('feFlood', { x: b / 2 - 0.5, y: b / 2 - 0.5, width: 1, height: 1, 'flood-color': '#000000', result: `${out}d` })
+          add('feComposite', { in: `${out}d`, in2: `${out}d`, x: 0, y: 0, width: b, height: b, result: `${out}u` })
+          add('feTile', { in: `${out}u`, result: `${out}t` })
+          add('feComposite', { in: input, in2: `${out}t`, operator: 'in', result: `${out}p` })
+          add('feMorphology', { in: `${out}p`, operator: 'dilate', radius: b / 2, result: out })
+          break
+        }
+        case 'dither': {
+          // No dithering in SVG: colour snaps to steps per channel, as many as a palette of this size spans.
+          const d = ditherOf(effect)
+          const steps = d.lab ? Math.max(2, Math.round(Math.cbrt(d.lab.length)) + 1) : d.levels
+          const node = add('feComponentTransfer', { in: input, result: out })
+          const values = Array.from({ length: steps }, (_, i) => i / (steps - 1)).join(' ')
+          for (const channel of ['R', 'G', 'B']) node.append(el(`feFunc${channel}`, { type: 'discrete', tableValues: values }))
+          break
+        }
+        case 'lighting': {
+          // SVG lights the bevel only, from the layer's blurred alpha: diffuse and shine per lamp, with the falloff as a
+          // picture. Normal maps and shadows need the Canvas 2D or WebGL2 renderer.
+          const setup = lightingOf(effect, 1)
+          add('feGaussianBlur', { in: input, stdDeviation: setup.bevel, result: `${out}h` })
+          // Sobel over a quarter, as feDiffuseLighting reads height, gives twice the slope, so the scale is halved.
+          const surface = (setup.bevel * setup.depth) / 2
+          const hex = (/** @type {number[]} */ c) => `rgb(${c.map(v => Math.round(Math.min(1, Math.max(0, v)) * 255)).join(', ')})`
+          add('feFlood', { 'flood-color': hex(setup.ambient), result: `${out}s` })
+          let sum = `${out}s`
+          setup.lights.forEach((l, k) => {
+            const brightest = Math.max(1, ...l.color)
+            /** @param {string} name */
+            const source = name => {
+              if (l.type === 1) return el('feDistantLight', { azimuth: (Math.atan2(-l.dy, -l.dx) * 180) / Math.PI, elevation: (l.elevation * 180) / Math.PI })
+              if (l.type === 2) {
+                return el('feSpotLight', {
+                  x: l.x, y: l.y, z: l.z, pointsAtX: l.x + l.dx * 100, pointsAtY: l.y + l.dy * 100, pointsAtZ: 0,
+                  limitingConeAngle: (Math.acos(l.cosOuter) * 180) / Math.PI,
+                })
+              }
+              return el(name, { x: l.x, y: l.y, z: l.z })
+            }
+            const lit = add('feDiffuseLighting', { in: `${out}h`, surfaceScale: surface, diffuseConstant: 1, 'lighting-color': hex(l.color.map(v => v / brightest)), result: `${out}l${k}` })
+            lit.append(source('fePointLight'))
+            let light = `${out}l${k}`
+            if (brightest > 1) light = scaleAll(light, brightest)
+            if (l.type !== 1 && l.radius > 0) {
+              const stops = Array.from({ length: 9 }, (_, i) => `<stop offset="${i / 8}" stop-color="${hex(Array(3).fill((1 - i / 8) ** 2))}"/>`).join('')
+              const markup = `<defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="${l.x}" cy="${l.y}" r="${l.radius}">${stops}</radialGradient></defs><rect width="100%" height="100%" fill="url(#g)"/>`
+              const svgText = `<svg xmlns="${NS}" width="${size[0]}" height="${size[1]}">${markup}</svg>`
+              add('feImage', { href: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgText)}`, x: 0, y: 0, width: size[0], height: size[1], preserveAspectRatio: 'none', result: `${out}f${k}` })
+              add('feComposite', { in: light, in2: `${out}f${k}`, operator: 'arithmetic', k1: 1, k2: 0, k3: 0, k4: 0, result: `${out}m${k}` })
+              light = `${out}m${k}`
+            }
+            add('feComposite', { in: sum, in2: light, operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: `${out}a${k}` })
+            sum = `${out}a${k}`
+          })
+          add('feComposite', { in: input, in2: sum, operator: 'arithmetic', k1: 1, k2: 0, k3: 0, k4: 0, result: `${out}p` })
+          if (setup.specular > 0) {
+            let shine = ''
+            setup.lights.forEach((l, k) => {
+              const node = add('feSpecularLighting', {
+                in: `${out}h`, surfaceScale: surface, specularConstant: setup.specular, specularExponent: Math.min(128, Math.max(1, setup.shininess)),
+                'lighting-color': hex(l.color), result: `${out}g${k}`,
+              })
+              node.append(l.type === 1
+                ? el('feDistantLight', { azimuth: (Math.atan2(-l.dy, -l.dx) * 180) / Math.PI, elevation: (l.elevation * 180) / Math.PI })
+                : el('fePointLight', { x: l.x, y: l.y, z: l.z }))
+              if (shine) add('feComposite', { in: shine, in2: `${out}g${k}`, operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: `${out}t${k}` })
+              shine = shine ? `${out}t${k}` : `${out}g${k}`
+            })
+            add('feComposite', { in: shine, in2: input, operator: 'in', result: `${out}q` })
+            add('feComposite', { in: `${out}p`, in2: `${out}q`, operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: out })
+          } else add('feComposite', { in: `${out}p`, in2: input, operator: 'in', result: out })
+          break
+        }
+        case 'distort': {
+          // A displacement map drawn here from the same warps: offsets only, without shading or colour split.
+          const { packed, count } = packWarps(effect.warps, 1)
+          const W = Math.ceil(size[0])
+          const H = Math.ceil(size[1])
+          const offsets = new Float32Array(W * H * 2)
+          let most = 0
+          for (let y = 0; y < H && count > 0; y++) {
+            for (let x = 0; x < W; x++) {
+              const [ox, oy] = warpAt(x + 0.5, y + 0.5, packed, count)
+              offsets[(y * W + x) * 2] = ox
+              offsets[(y * W + x) * 2 + 1] = oy
+              most = Math.max(most, Math.abs(ox), Math.abs(oy))
+            }
+          }
+          if (most === 0) {
+            add('feOffset', { in: input, dx: 0, dy: 0, result: out })
+            break
+          }
+          const canvas = doc.createElement('canvas')
+          canvas.width = W
+          canvas.height = H
+          const c = /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d'))
+          const map = c.createImageData(W, H)
+          for (let i = 0; i < W * H; i++) {
+            map.data[i * 4] = Math.round((0.5 + offsets[i * 2] / (2 * most)) * 255)
+            map.data[i * 4 + 1] = Math.round((0.5 + offsets[i * 2 + 1] / (2 * most)) * 255)
+            map.data[i * 4 + 3] = 255
+          }
+          c.putImageData(map, 0, 0)
+          add('feImage', { href: canvas.toDataURL('image/png'), x: 0, y: 0, width: size[0], height: size[1], preserveAspectRatio: 'none', result: `${out}m` })
+          add('feDisplacementMap', { in: input, in2: `${out}m`, scale: 2 * most, xChannelSelector: 'R', yChannelSelector: 'G', result: out })
+          break
+        }
+        case 'lightWrap':
+          // A filter cannot see what lies behind the layer, so SVG leaves it as it is.
+          add('feOffset', { in: input, dx: 0, dy: 0, result: out })
+          break
+        case 'innerShadow': {
+          add('feColorMatrix', { in: input, type: 'matrix', values: ALPHA_ONLY, result: `${out}a` })
+          add('feOffset', { in: `${out}a`, dx: effect.x, dy: effect.y, result: `${out}o` })
+          add('feGaussianBlur', { in: `${out}o`, stdDeviation: effect.blur, result: `${out}b` })
+          filter.append(spreadNode(`${out}b`, effect.spread, `${out}s`))
+          add('feFlood', { 'flood-color': effect.color, result: `${out}f` })
+          add('feComposite', { in: `${out}f`, in2: `${out}s`, operator: 'out', result: `${out}k` })
+          add('feComposite', { in: `${out}k`, in2: input, operator: 'in', result: `${out}c` })
+          add('feBlend', { in: `${out}c`, in2: input, mode: effect.blend === 'add' ? 'plus-lighter' : effect.blend, result: out })
+          break
+        }
+        case 'chromaKey': {
+          // A straight line stands in for the distance to the key: how far each pixel's chroma lies along the key's.
+          const key = keyOf(effect)
+          const [dx, dy] = key.dir
+          const cb = [-0.2126 / 1.8556, -0.7152 / 1.8556, (1 - 0.0722) / 1.8556]
+          const cr = [(1 - 0.2126) / 1.5748, -0.7152 / 1.5748, -0.0722 / 1.5748]
+          const along = [0, 1, 2].map(c => (dx * cb[c] + dy * cr[c]) / key.len)
+          // keep = (1 - along - tolerance) / softness, into the alpha of a picture the graphic is then cut by.
+          const k = 1 / key.softness
+          const row = [...along.map(v => -v * k), 0, (1 - key.tolerance) * k]
+          add('feColorMatrix', { in: input, type: 'matrix', values: `0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  ${row.join(' ')}`, result: `${out}k` })
+          add('feComposite', { in: input, in2: `${out}k`, operator: 'in', result: out })
+          break
+        }
         case 'glow':
         case 'diffusion': {
           let from = input

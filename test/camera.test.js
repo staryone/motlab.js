@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { scene, group, rect, track, verify, ease } from '../src/index.js'
-import { camera, plane, vcam, shots, mixViews, follow, trauma, shake, punch } from '../src/addons/camera.js'
+import { camera, plane, vcam, shots, mixViews, follow, trauma, shake, punch, project, cameraSpeed } from '../src/addons/camera.js'
 
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`)
 const box = (id, extra = {}) => rect({ id, w: 10, h: 10, ...extra })
@@ -60,8 +60,10 @@ test('shots cut, and blend from what was showing with zoom mixed on a log scale'
   ])
   assert.equal(brain(0.5).x, 0)
   const mid = brain(1.5)
-  assert.equal(mid.x, 50)
+  // Halfway in, the point the closer view centres has come half the way to the middle of the frame on screen.
+  close(mid.x, 75)
   close(mid.zoom, 2)
+  close(mixViews(brain(0), brain(2.5), 0.5, { path: 'linear' }).x, 50)
   assert.equal(brain(2.5).x, 100)
   assert.equal(brain(3).x, -50)
   assert.equal(brain(-1).x, 0)
@@ -167,4 +169,94 @@ test('follow caches target grid samples across consecutive frames without losing
   assert.ok(calls - afterFirst <= 50, `expected <= 50 new samples, got ${calls - afterFirst}`)
   const fresh = follow(t => Math.sin(t * 2) * 100, { duration: 0.6 })
   assert.equal(f(1 + 10 / 30), fresh(1 + 10 / 30))
+})
+
+/** @param {Partial<import('../src/addons/camera.js').View>} v */
+const view = v => ({ x: 0, y: 0, zoom: 1, rotation: 0, dolly: 0, ox: 0, oy: 0, ...v })
+
+test('a push in brings the point it ends on straight to the middle, never swinging out first, even while rolling', () => {
+  const size = /** @type {[number, number]} */ ([1920, 1080])
+  for (const rotation of [0, 25]) {
+    const a = view({ x: 960, y: 540, zoom: 1 })
+    const b = view({ x: 1500, y: 260, zoom: 4, rotation })
+    const path = Array.from({ length: 21 }, (_, i) => project(mixViews(a, b, i / 20), [b.x, b.y], { size })(0))
+    const [p0, p1] = [path[0], path[20]]
+    close(p1[0], 960, 1e-6)
+    close(p1[1], 540, 1e-6)
+    let last = Infinity
+    for (const [x, y] of path) {
+      // On the line from where it starts to the middle, and always closer.
+      close((p1[0] - p0[0]) * (p0[1] - y) - (p0[0] - x) * (p1[1] - p0[1]), 0, 1e-6)
+      const d = Math.hypot(x - 960, y - 540)
+      assert.ok(d <= last + 1e-9)
+      last = d
+    }
+  }
+})
+
+test('fly pulls out on a long jump and lands on both ends exactly, as van Wijk and Nuij describe', () => {
+  const a = view({ x: 0, y: 0, zoom: 2 })
+  const b = view({ x: 8000, y: 3000, zoom: 2 })
+  const fly = (/** @type {number} */ k) => mixViews(a, b, k, { path: 'fly', width: 1920 })
+  assert.deepEqual([fly(0).x, fly(0).y], [0, 0])
+  close(fly(0).zoom, 2)
+  close(fly(1).x, 8000, 1e-6)
+  close(fly(1).zoom, 2, 1e-9)
+  assert.ok(fly(0.5).zoom < 0.5, 'far out halfway')
+  const further = mixViews(a, b, 0.5, { path: 'fly', rho: 2, width: 1920 })
+  assert.notEqual(further.zoom, fly(0.5).zoom)
+  const still = mixViews(view({ x: 5, zoom: 1 }), view({ x: 5, zoom: 4 }), 0.5, { path: 'fly' })
+  close(still.zoom, 2)
+  const brain = shots([{ at: 0, view: { x: 0, zoom: 2 } }, { at: 1, view: { x: 8000, y: 3000, zoom: 2 }, blend: 2, fly: true }], { width: 1920 })
+  assert.ok(brain(2).zoom < 0.5)
+  assert.throws(() => shots([{ at: 0, view: {} }, { at: 1, view: {}, fly: -1 }]), /fly -1/)
+  assert.throws(() => mixViews(a, b, 0.5, /** @type {any} */ ({ path: 'curvy' })), /path must be/)
+})
+
+test('project puts a world point where the camera shows it, at any depth', () => {
+  const size = /** @type {[number, number]} */ ([200, 100])
+  const v = { x: 50, y: 20, zoom: 2 }
+  assert.deepEqual(project(v, [50, 20], { size })(0), [100, 50])
+  assert.deepEqual(project(v, [60, 20], { size })(0), [120, 50])
+  const far = project(v, [60, 20], { size, z: -1000 })(0)
+  close(far[0], 110)
+  const rolled = project({ x: 0, y: 0, rotation: 90 }, [10, 0], { size })(0)
+  close(rolled[0], 100)
+  close(rolled[1], 40)
+  // The same place camera() draws a child at.
+  const s = scene({ duration: 1, size, root: camera({ view: vcam({ x: 50, y: 20, zoom: 2, rotation: 30 }), size }, [box('b', { x: 60, y: 30 })]) })
+  const [item] = s.evaluate(0)
+  const [px, py] = project({ x: 50, y: 20, zoom: 2, rotation: 30 }, [60, 30], { size })(0)
+  if (item.type === 'layer' || item.type === 'transition') throw new Error('expected a shape')
+  close(item.matrix[4], px, 1e-9)
+  close(item.matrix[5], py, 1e-9)
+})
+
+test('cameraSpeed measures how fast the picture moves', () => {
+  const size = /** @type {[number, number]} */ ([200, 100])
+  close(cameraSpeed({ x: 0 }, { size })(1), 0)
+  close(cameraSpeed(t => ({ x: 100 * t }), { size })(1), 100, 1e-6)
+  close(cameraSpeed(t => ({ x: 100 * t, zoom: 2 }), { size })(1), 200, 1e-6)
+  assert.ok(cameraSpeed(t => ({ rotation: 90 * t }), { size })(1) > 0)
+})
+
+test('motionBlur samples: auto takes as many moments as the fastest point needs, and none while still', () => {
+  const blurred = (/** @type {import('../src/core/math.js').Value<number>} */ x, /** @type {any} */ blur) =>
+    make(group({ id: 'g', motionBlur: { samples: 'auto', ...blur } }, [rect({ x, w: 10, h: 10 })])).evaluate(1)[0]
+  const still = blurred(10, {})
+  assert.ok(still.type === 'layer' && still.items && !still.samples)
+  // 600 px a second over a 1/60 s shutter is 10 px: a moment every 2 px, ends included.
+  const moving = blurred(t => 600 * t, {})
+  assert.ok(moving.type === 'layer' && moving.samples?.length === 6)
+  const capped = blurred(t => 60000 * t, { max: 12 })
+  assert.ok(capped.type === 'layer' && capped.samples?.length === 12)
+  const fine = blurred(t => 600 * t, { step: 0.5 })
+  assert.ok(fine.type === 'layer' && fine.samples?.length === 21)
+  if (moving.type !== 'layer' || !moving.samples) return
+  const xs = moving.samples.map(list => list[0].type === 'shape' ? list[0].matrix[4] : NaN)
+  close(xs[0], 595)
+  close(xs[5], 605)
+  assert.throws(() => group({ motionBlur: { samples: 'some' } }), /'auto' or a whole number/)
+  assert.throws(() => group({ motionBlur: { samples: 'auto', step: 0 } }), /step must be above 0/)
+  assert.equal(verify(make(group({ motionBlur: { samples: 'auto' } }, [rect({ x: t => 300 * Math.sin(t * 3), w: 10, h: 10 })])), { fps: 10 }).ok, true)
 })

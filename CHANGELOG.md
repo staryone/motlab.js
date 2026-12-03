@@ -3,6 +3,39 @@
 Changes are grouped as Added, Changed, Deprecated, Removed, Fixed and Experimental, and each release lists its date.
 What counts as stable is set out in [docs/stability.md](docs/stability.md).
 
+## Unreleased
+
+### Added
+
+- Grading effects in the fx addon: `levels`, `curves`, `adjust`, `tint`, `colorize` (Live2D's multiply and screen
+  colours), `colorMatrix`, `lut` with `parseCube` for .cube files, and `chromaKey`. Canvas 2D, SVG and WebGL2 share
+  one set of colour sums, so their pixels agree to within a level.
+- Shadow effects: `shadow` with `contactShadow` and `castShadow` for shadows on a floor, `innerShadow`, and `tone` and
+  `highlight` for cel shading that follows a light.
+- Pixel art: `pixelate`, `dither` (Bayer, to a palette or to levels per channel), and `ramp()` in the color addon.
+- 2D lighting: the `lighting` effect with `pointLight`, `sunLight` and `spotLight`, a bevel or a normal map that turns
+  with its picture, Blinn-Phong shine, and shadows from occluders.
+- `distort` with `ripple`, `shockwave`, `bulge`, `swirl`, `push` and `crack`; `cornerPin` for perspective; `lightWrap`.
+- The tracking addon: track files as Values, with lost frames filled in, smoothing, `follow`, `plane`, `carry`,
+  `matte` and `camera`, and the homography helpers.
+- The parts addon: `svgParts` turns an SVG and its rig.json into a character, posed by Values or bound to rig bones.
+- Captions in the edit addon: `captions`, `captionAt`, `captionText` and `transcriptWords`, with lines broken where
+  subtitle guidelines break them, two-line captions and word-by-word highlight.
+- Sprite stacks in the cel addon: `stackSheet` and `spriteStack`.
+- `brush()` in the path addon: filled brush strokes with pressure, taper, a writing tip and seeded jitter.
+- Colour lines in `trace`: `colorLines` split areas without being ink.
+- In the camera addon: `fly` on `shots`, `project` and `cameraSpeed`.
+- `motionBlur: { samples: 'auto' }`, which takes as many moments as the motion needs.
+- A `tint` prop on `image` and `mesh` nodes.
+- Effect parameters may be nodes, drawn in the group's place (for normal maps and occluders), and lists of objects
+  whose parts are Values (for lights and warps).
+
+### Changed
+
+- A camera blend now brings the point the closer view looks at to the middle of the frame in a straight line on
+  screen, even while the frame rolls, instead of mixing x and y straight in the world, which swung it outward first.
+  `mixViews(a, b, k, { path: 'linear' })` keeps the old mix.
+
 ## 0.1.1 - 2026-12-03
 
 ### Added

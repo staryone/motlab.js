@@ -25,14 +25,18 @@ import { scene, timeline, group, rect, ellipse, text, image, video, mesh, transi
 import { canvas2d, verifyPixels, toPNG, toPNGSequence, toSpriteSheet, planSpriteSheet } from 'motlab.js/renderer/canvas2d'
 import { svg } from 'motlab.js/renderer/svg'
 import { webgl2 } from 'motlab.js/renderer/webgl2'   // also exports its own verifyPixels and toPNG
-import { blur, glow, diffusion, grain, para, vignette, satsuei } from 'motlab.js/addons/fx'
-import { mix, oklch, oklab, srgb, linearGradient, radialGradient, parse as parseColor } from 'motlab.js/addons/color'
-import { parse as parsePath, length, trim, along, toCurves } from 'motlab.js/addons/path'
+import { blur, glow, diffusion, grain, para, vignette, satsuei, levels, curves, adjust, tint, colorize, colorMatrix,
+  lut, parseCube, chromaKey, shadow, contactShadow, castShadow, innerShadow, tone, highlight, pixelate, dither,
+  lighting, pointLight, sunLight, spotLight, distort, ripple, shockwave, bulge, swirl, push, crack, cornerPin,
+  lightWrap } from 'motlab.js/addons/fx'
+import { mix, oklch, oklab, srgb, linearGradient, radialGradient, ramp, parse as parseColor } from 'motlab.js/addons/color'
+import { parse as parsePath, length, trim, along, toCurves, brush } from 'motlab.js/addons/path'
 import { animate, cascade, range, wiggly } from 'motlab.js/addons/text'
 import { bind } from 'motlab.js/addons/dom'
 import { player } from 'motlab.js/addons/player'
-import { xsheet, on, slot, palette, aseprite, spriteSheet, sprite, onion, lightTable } from 'motlab.js/addons/cel'
-import { camera, plane, vcam, shots, follow, trauma, shake, punch } from 'motlab.js/addons/camera'
+import { xsheet, on, slot, palette, aseprite, spriteSheet, sprite, onion, lightTable, stackSheet, spriteStack }
+  from 'motlab.js/addons/cel'
+import { camera, plane, vcam, shots, mixViews, follow, trauma, shake, punch, project, cameraSpeed } from 'motlab.js/addons/camera'
 import { cloner, grid, radial, line, points, onPath, radialField, linearField, noiseField, invert, transform,
   timeOffset, jitter } from 'motlab.js/addons/clone'
 import { particles } from 'motlab.js/addons/particles'
@@ -43,7 +47,10 @@ import { physics, circle, box, pin, link, simParticles } from 'motlab.js/addons/
 import { machine, blendTree } from 'motlab.js/addons/machine'
 import { decodeAudio, analyze, levels, pulse, beatClock, beatMarkers, playSound } from 'motlab.js/addons/audio'
 import { demux, openVideo } from 'motlab.js/addons/media'
-import { edit, clip, gap, cuts, split, ripple, roll, slip, slide, footage, toOTIO, fromOTIO } from 'motlab.js/addons/edit'
+import { edit, clip, gap, cuts, split, ripple, roll, slip, slide, footage, toOTIO, fromOTIO, captions, captionAt,
+  captionText, transcriptWords } from 'motlab.js/addons/edit'
+import { tracking, homography, applyHomography, quad, grow } from 'motlab.js/addons/tracking'
+import { svgParts } from 'motlab.js/addons/parts'
 import { controls, recorder, fromRecording } from 'motlab.js/addons/input'
 import { game } from 'motlab.js/addons/game'
 import { rapier } from 'motlab.js/adapters/rapier'           // these need the library installed, see Adapters
@@ -53,6 +60,9 @@ import { threeLayer, threeTexture } from 'motlab.js/adapters/three'
 import { pixiLayer, pixiTexture } from 'motlab.js/adapters/pixi'
 import { canvasLayer, sceneCanvas } from 'motlab.js/adapters/canvas'
 ```
+
+A few names repeat across modules: fx's `levels` and `ripple`, audio's `levels` and edit's `ripple`. Rename one when a
+file needs both: `import { ripple as waterRipple } from 'motlab.js/addons/fx'`.
 
 In a page without a bundler, import from the files: `./src/index.js`, `./src/renderer/<name>.js`,
 `./src/addons/<name>.js` and `./src/adapters/<name>.js`.
@@ -105,12 +115,14 @@ order among siblings; higher is in front), `blend` (`'normal'`, `'multiply'`, `'
   `lineHeight` is in px (default 1.2 times the font size) and `width` wraps at spaces. A font family that is not
   generic (`sans-serif`, `serif`, `monospace`, `system-ui` and the like) must be listed in the scene's
   `assets.fonts`, or evaluating the text throws, so every machine draws the same letters.
-- `image({ src, w, h, crop, smooth })`: `src` is a key of the scene's `assets.images`. `crop: [x, y, w, h]` draws only
-  that part of the source (w and h default to the crop's size); `smooth: false` keeps pixel art sharp when scaled.
+- `image({ src, w, h, crop, smooth, tint })`: `src` is a key of the scene's `assets.images`. `crop: [x, y, w, h]` draws
+  only that part of the source (w and h default to the crop's size); `smooth: false` keeps pixel art sharp when
+  scaled. `tint` multiplies the picture's colours by a CSS colour, as Pixi's and Spine's tint do, for a darker copy
+  without a layer; the colour's alpha is how much of it applies.
 - `video({ src, time, w, h, crop, smooth })`: a frame of footage. `src` is a key of the scene's `assets.videos` (MP4
   files: H.264, HEVC, VP9 or AV1); `time` is the moment of the footage to show, in its own seconds, and defaults to
   the node's local time. The frame for every time is exact.
-- `mesh({ src, points, uvs, triangles, smooth })`: an image from `assets.images` drawn through triangles whose points
+- `mesh({ src, points, uvs, triangles, smooth, tint })`: an image from `assets.images` drawn through triangles whose points
   can move, like an ArtMesh in Live2D or a mesh in Spine. `points` (a Value) and `uvs` are flat `x, y` lists of the
   same length: where each vertex sits in node px, and which image px it shows. `triangles` holds three vertex indices
   per triangle. `gridMesh` from the deform addon builds all three over a box; bend the picture by passing its points
@@ -144,6 +156,8 @@ opacity and blend apply to the whole.
 - `time: t => t / 2` remaps time for the children, like an After Effects precomp: slow motion, freeze frames
   (`time: 1.2`) or reverse (`time: t => 3 - t`).
 - `motionBlur: { samples: 8, shutter: 1 / 60 }` averages moments across the shutter, including the group's own motion.
+  `samples: 'auto'` takes as many moments as the fastest moving point needs, one every `step` px (default 2) up to
+  `max` (default 32), and none at all while nothing moves.
 - `effects: [glow(), grain()]` runs image effects over the layer, in order. Every parameter may be a Value. The fx
   addon builds them: `blur(radius)`, `glow({ radius, strength, threshold })` (what is brighter than `threshold` 0..1
   spreads and is screened back on), `diffusion({ radius, strength })` (the soft bloom of anime photography),
@@ -151,7 +165,61 @@ opacity and blend apply to the whole.
   `para({ from, to, angle, blend, opacity })` (a gradient laid over the layer, inside its shape) and
   `vignette({ strength, radius })`. `satsuei()` returns the anime finishing pass as a list (diffusion, a warm light
   from above, a vignette, fine grain); pass `false` or options per part: `satsuei({ vignette: false })`. Spread it
-  into the list: `effects: [glow(), ...satsuei()]`. Defaults are in `EFFECTS`.
+  into the list: `effects: [glow(), ...satsuei()]`. Defaults are in `EFFECTS`. Colour, shadow, pixel art, light
+  and distortion effects are in the next section.
+
+## Colour, shadow, light and distortion effects (motlab.js/addons/fx)
+
+These go in a group's `effects` like the ones above, in any order, and every parameter may be a Value. Sizes and
+positions are scene px. Canvas 2D and WebGL2 compute them the same way, to within a level or two out of 255; where SVG
+can only come close, it says so below.
+
+```js
+group({ effects: [adjust({ exposure: 0.3, saturation: 1.2 }), tint({ black: '#1c0f2e', white: '#ffdcae', amount: 0.4 })] }, [shot])
+group({ effects: [contactShadow({ ground: 560 }), castShadow({ ground: 560, angle: 35 })] }, [hero])
+group({ effects: [tone({ angle: 45, distance: 18 }), highlight({ distance: 5 })] }, [armShape])
+group({ effects: [lighting({ lights: [pointLight({ x: t => 200 + 80 * t, y: 120, z: 80, radius: 500 })],
+  occluders: group({}, [rect({ x: 300, y: 200, w: 60, h: 60 })]) })] }, [room])
+```
+
+- Grading: `levels({ black, white, gamma, outBlack, outWhite })` (each a number or `[r, g, b]`), `curves({ points,
+  red, green, blue })` (`[x, y]` from 0 to 1 joined by a curve that never overshoots; `points` first, then each
+  channel), `adjust({ exposure, contrast, brightness, saturation, hue })` (stops, multiplier, offset, multiplier,
+  degrees, in that order), `tint({ black, white, amount })` (luma picks a colour between the two, as After Effects'
+  Tint), `colorize({ multiply, screen })` (Live2D's multiply and screen colours: recolours pictures, and a white
+  `screen` flashes a hit), `colorMatrix(values)` (20 numbers, as feColorMatrix).
+- `lut(parseCube(text), { amount })` applies a .cube LUT, 1D or 3D. `chromaKey({ color, tolerance, softness, spill })`
+  keys out a screen: take `color` from the screen itself; tolerance and softness are in units of that colour's own
+  colourfulness, so dim and bright parts of the screen key alike. SVG reads a 3D LUT along its grey axis only and keys
+  along a straight line, without spill.
+- Shadows: `shadow({ x, y, blur, spread, color, scale, skew, origin })` lays the layer's shape under it; `scale` and
+  `skew` squash or slant it around `origin`. `contactShadow({ ground, height, blur, color })` is the squashed soft
+  shadow under something standing on the floor at `ground` (a y); `castShadow({ ground, angle, length, blur, color })`
+  throws the shape along the floor. `innerShadow({ x, y, blur, spread, color, blend })` shades inside the shape.
+  `tone({ angle, distance, softness, color, blend })` is cel shading: the side away from a light travelling at
+  `angle` (degrees clockwise from right, 90 is light from above), cut by the part's own outline moved toward it;
+  `highlight` is the lit rim. Put them on each part's group, so every part gets its own terminator.
+- Pixel art: `pixelate(size)` averages blocks of `size` px from the frame's top left. `dither({ palette, levels, size,
+  amount, matrix })` snaps to a palette (2 to 64 colours, nearest in OKLab) or to `levels` per channel through a 2, 4
+  or 8 Bayer matrix; give it pixelate's size. `ramp(color)` from the color addon builds a palette ramp that turns cool
+  in the shadows and warm in the light. SVG pixelates by sampling each block's middle and dithers by posterizing per
+  channel, without a palette.
+- `lighting({ lights, ambient, bevel, depth, normals, normalY, specular, shininess, occluders, softness })` lights the
+  layer as a surface. Lights: `pointLight({ x, y, z, color, intensity, radius })`, `sunLight({ angle, elevation,
+  color, intensity })` and `spotLight({ x, y, z, angle, cone, edge, color, intensity, radius })`, at most 8, each part
+  a Value. The surface bulges along the layer's edges by `bevel` px, or follows `normals`, a node drawn in the layer's
+  place as a normal map (green up unless `normalY: 'down'`); a normal map turns with a picture that turns.
+  `occluders`, a node drawn the same way, casts shadows; an occluder is lit itself. Canvas 2D lights on the CPU, so a
+  big lit layer is slow there: a 1280 by 720 frame with five lights in three lit layers and shadows from four
+  occluders took 0.33 to 0.45 s in Canvas 2D and about 10 ms in WebGL2 on one laptop. Use WebGL2 to play it live. SVG lights the bevel only, without normal maps or
+  shadows.
+- `distort([ripple({ x, y, start }), shockwave(...), bulge(...), swirl(...), push(...), crack(...)])` moves pixels;
+  `start` (seconds) makes a ripple or shockwave begin then. SVG moves pixels through a displacement map, without the
+  shading and colour split.
+- `cornerPin({ to, box })` lays the layer's `box` (default the whole frame) onto four corners in perspective, clockwise
+  from the top left: `to: track.plane('screen', { fit })` follows footage. `lightWrap({ radius, amount })` spills the
+  blurred backdrop over the layer's edges, for something laid onto a bright shot; SVG cannot read the backdrop and
+  leaves the layer as it is.
 
 ## Colour (motlab.js/addons/color)
 
@@ -159,6 +227,8 @@ opacity and blend apply to the whole.
 - Tracks blend colours with a type: `fill: track([[0, '#0b1020'], [2, '#ff5a1f']], { type: oklch })`.
 - `linearGradient({ from: [x0, y0], to: [x1, y1], stops: [[0, '#f60'], [1, '#60f']], space: 'oklch' })` and
   `radialGradient({ from, r0, to, r1, stops })` give a fill or stroke, in the node's own coordinates.
+- `ramp(color, { steps, hueShift, dark, light })` gives a pixel artist's ramp, darkest first, with `color` in the middle:
+  darker steps turn toward blue and violet, lighter ones toward yellow, and the top goes pale.
 - `parseColor` reads hex, `rgb()`, `hsl()`, `oklab()`, `oklch()` and basic names (black, white, red, navy, ...).
 
 ## Paths (motlab.js/addons/path)
@@ -170,6 +240,11 @@ opacity and blend apply to the whole.
   `x: t => along(p, prog(t, 0, 2)).x`, `rotation: t => along(p, prog(t, 0, 2)).angle`.
 - `toCurves(p)` redraws a path with moves, lines, cubics and closes only (arcs, ellipses and rounded corners become
   cubics), so deformers can move every point.
+- `brush(line, { width, pressure, taper, tip, start, end, jitter, seed, step })` turns a path, or points `[x, y]` or
+  `[x, y, pressure]` that a smooth curve joins, into a filled brush stroke: width follows pressure, `taper` px thins
+  the ends, `jitter` wavers it by seeded noise. `start` and `end` draw part of it with the same widths, and `tip`
+  narrows the end being drawn: `shape({ path: t => brush(sig, { width: 8, end: prog(t, 0, 2), tip: 30 }), fill: '#222' })`.
+  It is made of round dabs, so sharp turns fill solid.
 
 ## Text animation (motlab.js/addons/text)
 
@@ -225,6 +300,11 @@ rect({ w: 60, h: 90, fill: colours('skin'), stroke: colours('line') })
 - `onion(node, { before, after, step, keys, opacity, colors })` adds faded copies before (red) and after (green).
   Pass `keys: sheet.keys('body')` to step by drawing instead of by `step` seconds. `lightTable(node, { at: [t1, t2] })`
   pins copies at fixed times. Both are ordinary nodes, so they render and verify.
+- `spriteStack({ sheet: stackSheet({ slices, size: [w, d] }), src, angle, pitch, shade, fill, ...groupProps })` draws
+  an object as slices from bottom to top, each turned by `angle` and lifted up the screen, so a flat picture reads as
+  solid when it turns. The node's origin is the middle of the bottom slice and its `scale` is px per voxel. `pitch`
+  (degrees above the horizon) flattens and spaces the slices as seen from that height; `shade` darkens the lower
+  slices. `stackSheet` also reads the .stack.json that motlab-assets' slices.py writes.
 
 ## Camera (motlab.js/addons/camera)
 
@@ -249,7 +329,14 @@ camera({ view, size: [1280, 720] }, [
 - `plane(z, children)` scales a group so its children look their drawn size when the camera rests at zoom 1 and dolly
   0. Draw plane contents around (0, 0), the point the resting camera centres.
 - `vcam({ x, y, position, zoom, rotation, dolly, shake })` builds a view from Values. `shots([{ at, view, blend, ease }])`
-  cuts, or blends over `blend` seconds from what was showing. Zoom blends on a log scale.
+  cuts, or blends over `blend` seconds from what was showing. Zoom blends on a log scale, and the point the closer
+  view looks at slides to the middle of the frame in a straight line, even while the frame rolls. `fly: true` on a
+  shot takes the long jump instead, pulling out on the way (van Wijk and Nuij's path, as d3's interpolateZoom);
+  `shots(list, { width })` gives it the frame's width (default 1920). `mixViews(a, b, k, { path })` mixes two views
+  the same ways; `path: 'linear'` mixes x and y straight in the world.
+- `project(view, [x, y], { size, focal, z })` gives, as a Value, where a world point shows in the frame, for a label at
+  its own size beside something the camera zooms in on. `cameraSpeed(view, { size, focal, z })` is how fast the
+  picture moves, in px per second.
 - `follow(target, { duration, lead })` trails a number or `[x, y]` Value like a critically damped spring: no
   overshoot, caught up after `duration` seconds. It is exact and pure, so frames can be computed in any order.
 - `trauma(hits, { decay })` is a 0..1 level from `[{ at, amount }]` hits, draining `decay` per second.
@@ -373,13 +460,33 @@ These return Values, so they plug into any prop: `shape({ path: warp(...) })`.
   (node px) showing the image px in `crop` (default: the same numbers as `box`). Its points are a plain list, so
   `warp(m.points, grid, points)` and `skin(m.points, r, options)` bend it like a path.
 
+## Characters from SVG (motlab.js/addons/parts)
+
+```js
+const kiko = svgParts(svgText, rigJson, { res: 2, prefix: 'kiko' })
+scene({ assets: { images: { ...kiko.images } }, root: kiko.node({ x: 400, y: 200, pose: { head: { rotation: t => 8 * Math.sin(t) } } }) })
+```
+
+- `svgParts(svg, rigJson, { res, prefix })` reads an SVG whose parts are top-level `<g id>` groups and a rig.json that
+  names them back to front, each with a `pivot` in SVG units and an optional `parent`, as motlab-assets' kits describe
+  characters. Each part becomes a picture of the whole viewBox with only that part showing, so pieces stay where the
+  artist drew them. Put `images` in the scene's assets. `res` is px per SVG unit for renderers that rasterize; the SVG
+  renderer keeps the parts as vectors.
+- `node({ pose, rig, bind, bindAt, ...groupProps })`: `pose` turns parts about their pivots after their parents,
+  `{ x, y, rotation, scale }` each a Value, rotation in degrees. With a motlab.js `rig` and `bind: { head: 'neck' }`, a
+  part follows a bone as it has moved since `bindAt`, so IK, drivers and swinging hair reach the drawing.
+
 ## Traced line art (motlab.js/addons/trace)
 
-`trace(pixels, { threshold, speck, close, tolerance, corner })` turns scanned or drawn line art into vector cels.
+`trace(pixels, { threshold, speck, close, tolerance, corner, colorLines, colorThreshold, hue })` turns scanned or drawn line art into vector cels.
 `pixels` is RGBA `{ width, height, data }`, as `getImageData` gives. It returns:
 
 - `lines`: the ink as one filled path, in image px. Pale lines, such as blue construction lines, stay out when they
   are lighter than `threshold` (0..1, default 0.5); specks and pinholes smaller than `speck` px are cleaned up.
+- `colorLines` names coloured pencil lines by their colour, as ink-and-paint marks where shadow and highlight meet:
+  `{ shadow: '#e0392b' }`. They split areas like ink but are not ink: `traced.colorLines.shadow` is their own path, and
+  each of their pixels belongs to the nearest area, so the paint on both sides meets under them. A pixel counts when
+  its hue is within `hue` degrees (40) of the line's and it is darker than `colorThreshold` (0.85).
 - `regions`: the closed areas between lines, `{ id, area, box, point, outside }`, numbered in reading order.
   `regionAt(x, y)` gives the area under a point, or -1 on a line. `close` (px) seals small gaps in the lines first.
 - `fill(areas, { trap })`: one path over areas picked by id or by a point inside, grown `trap` px under the lines.
@@ -513,6 +620,31 @@ scene({ duration: tighter.duration, assets: { videos: { shot: './shot.mp4' } }, 
 - `toOTIO(edit, { urls })` and `fromOTIO(json)` read and write OpenTimelineIO JSON, for editors.
 - `demux(bytes)` reads an MP4's tracks and samples (plain or fragmented); `await openVideo(url)` decodes exact frames
   outside a scene: `video.frame(video.frameIndexAt(t))`.
+- `captions(transcript, { edit, track, media, shift, maxChars, maxLines, maxGap, hold, minDuration })` sets a
+  transcript (Whisper's JSON, or `{ word, start, end }` in seconds of the recording) as captions the way subtitle
+  guidelines ask: lines end after sentences and clauses and not on weak words such as "the" or "yang", two lines stay
+  balanced, and a pause longer than `maxGap` starts a new caption. Given an edit, the words move onto its clock and
+  words the cuts took are left out. Each caption is `{ text, lines, start, end, words }`.
+- `captionText(list, { spoken, unspoken, pop, ...textProps })` shows the caption on screen as one text node, each word
+  coloured `spoken` once said and rising into place over `pop` seconds. `captionAt(list, t)` finds the caption.
+
+## Tracking (motlab.js/addons/tracking)
+
+```js
+const track = tracking(json, { smooth: 1 })   // the parsed <clip>.track.json from motlab's track.py
+group({ ...track.follow('logo', { fit: [0, 0, 1280, 720] }) }, [badge])
+group({ effects: [cornerPin({ box: [0, 0, 400, 240], to: track.plane('screen', { fit: [0, 0, 1280, 720], grow: 2 }) })] }, [ui])
+```
+
+- `tracking(json, { smooth })` reads a track file as Values. A frame where the tracker lost a track is filled in
+  between the kept frames on either side; `smooth` (frames) averages neighbours to calm jitter.
+- `point(name, index, options)`, `plane(name, options)` (corners for cornerPin), `carry(name, points, options)` (points
+  from the first frame, moved with the track), `follow(name, options)` (`{ x, y, rotation, scale }` props to spread
+  into a group), `confidence(name)`, `matte(name)` (the matte video and its time) and `camera(name)` (a solved 3D camera
+  for three.js). Options: `fit: [x, y, w, h]` where the clip is drawn, `time` (clip time for the node's time) and
+  `mode: 'blend'` to move smoothly between frames for motion blur.
+- `homography(from, to)`, `applyHomography(m, x, y)`, `quad(x, y, w, h, { angle, scale, anchor })` and `grow(quad, px)`
+  are the corner maths, for corners made by hand.
 
 ## Games (motlab.js/addons/game, motlab.js/addons/input)
 
@@ -790,5 +922,16 @@ export const hello = scene({
 - Driving a Pixi stage with its ticker, or a three.js clip with `mixer.update(delta)`: set state from t instead,
   with `mixer.setTime(t)` for clips.
 - Using a Rapier build without `-deterministic` and expecting other machines to match.
+- Thin lines of 1 to 2 px under a camera push: they shimmer as they are resampled each frame. Make them about 3.5 px
+  and lower their opacity, or move them by whole pixels.
+- Cel drawings on twos rendered at 25 or 30 fps: the holds come out uneven. Render posed animation at 24 fps, or set
+  the xsheet's rate to divide the frame rate.
+- Picking a chroma key colour from a colour picker: take it from the screen in the footage, where the light is.
+- A normal map from a tool that writes green down (DirectX style) lit upside down: give `normalY: 'down'`.
+- Expecting tone, highlight or a shadow to turn with the group: their offsets are in scene px, like a light that stays
+  put while the object turns.
+- Playing a lit scene live in Canvas 2D: lighting runs on the CPU there. Use WebGL2 for playback and keep Canvas 2D
+  for stills and verification.
+- Putting a cornerPin layer's content outside its `box`: only the box is pinned; the rest disappears.
 - Expecting a Rive state machine to seek like a clip: an earlier time replays it from the start, so long state
   machine shots scrubbed backwards cost more.

@@ -221,3 +221,33 @@ export function radialGradient({ from, r0 = 0, to = from, r1, stops, space = 'ok
     type: 'radial', x0: from[0], y0: from[1], r0, x1: to[0], y1: to[1], r1, stops: expandStops(stops, space, steps),
   })
 }
+
+/**
+ * A pixel artist's colour ramp around `color`: darker steps turn toward cool blue and violet, lighter steps toward warm
+ * yellow, chroma stays rich in the middle and shadows and goes pale at the top, so a shape shaded with it reads as lit.
+ * `color` itself is the middle step.
+ * @param {string} color
+ * @param {{ steps?: number, hueShift?: number, dark?: number, light?: number }} [options] steps defaults to 5;
+ *   hueShift, the degrees the ends turn, to 24; dark and light, the OKLab lightness of the ends, to 0.22 and 0.95.
+ * @returns {string[]} Darkest first, as hex.
+ */
+export function ramp(color, { steps = 5, hueShift = 24, dark = 0.22, light = 0.95 } = {}) {
+  if (!Number.isInteger(steps) || steps < 2) throw new RangeError(`ramp: steps must be a whole number of 2 or more, got ${steps}`)
+  const [L, C, H, alpha] = toOklch(parse(color))
+  const middle = Math.floor((steps - 1) / 2)
+  /** Turns h toward `to` by at most `by` degrees, the short way round. @param {number} h @param {number} to @param {number} by */
+  const toward = (h, to, by) => {
+    const gap = ((to - h + 540) % 360) - 180
+    return h + Math.sign(gap) * Math.min(Math.abs(gap), by)
+  }
+  return Array.from({ length: steps }, (_, i) => {
+    if (i === middle) return format(fromOklch([L, C, H, alpha]))
+    const below = i < middle
+    const u = below ? (middle - i) / middle : (i - middle) / (steps - 1 - middle)
+    const lightness = below ? L + (Math.min(dark, L) - L) * u : L + (Math.max(light, L) - L) * u
+    const chroma = C * (below ? 1 - 0.25 * u : 1 - 0.7 * u)
+    // Greys have no hue to turn.
+    const hue = C < 1e-4 ? H : toward(H, below ? 265 : 95, hueShift * u)
+    return format(fromOklch([lightness, chroma, hue, alpha]))
+  })
+}

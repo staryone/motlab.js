@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { scene, group, rect, verify } from '../src/index.js'
-import { xsheet, on, slot, palette, aseprite, spriteSheet, sprite, onion, lightTable } from '../src/addons/cel.js'
+import { xsheet, on, slot, palette, aseprite, spriteSheet, sprite, onion, lightTable, stackSheet, spriteStack } from '../src/addons/cel.js'
 
 const make = (root, extra = {}) => scene({ duration: 2, size: [100, 100], root, ...extra })
 const box = (id, extra = {}) => rect({ id, w: 10, h: 10, ...extra })
@@ -152,4 +152,40 @@ test('a cel scene with sheet, slots, palette and onion verifies', () => {
   const body = slot({ show: sheet.column('body'), drawings, x: t => t * 30 })
   const root = group({}, [onion(body, { keys: sheet.keys('body') })])
   assert.equal(verify(make(root), { fps: 24 }).ok, true)
+})
+
+test('stackSheet reads the .stack.json slices.py writes and any image of slices', () => {
+  const sheet = stackSheet({ image: 'car.stack.png', slices: 3, width: 16, depth: 10, layout: 'row', order: 'bottom-first' })
+  assert.deepEqual(sheet.crops, [[0, 0, 16, 10], [16, 0, 16, 10], [32, 0, 16, 10]])
+  assert.deepEqual(stackSheet({ slices: 2, size: [8, 4], layout: 'column', order: 'top-first' }).crops, [[0, 4, 8, 4], [0, 0, 8, 4]])
+  assert.throws(() => stackSheet({ slices: 0, size: [1, 1] }), /slices must be a whole number/)
+  assert.throws(() => stackSheet({ slices: 2 }), /size of one slice/)
+})
+
+test('spriteStack lifts each slice up the screen, turns it in its own plane, and shades the bottom', () => {
+  const sheet = stackSheet({ slices: 3, size: [10, 6] })
+  const stack = spriteStack({ sheet, src: 'car', x: 50, y: 80, scale: 1, angle: 90, shade: 0.4 })
+  const items = make(stack).evaluate(0)
+  assert.equal(items.length, 3)
+  const [bottom, middle, top] = /** @type {any[]} */ (items)
+  // The middle of each slice: one px up the screen per slice, whatever the turn.
+  const centre = (/** @type {any} */ it) => [it.matrix[0] * 5 + it.matrix[2] * 3 + it.matrix[4], it.matrix[1] * 5 + it.matrix[3] * 3 + it.matrix[5]]
+  assert.deepEqual(centre(bottom).map(v => Math.round(v * 1e9) / 1e9), [50, 80])
+  assert.deepEqual(centre(top).map(v => Math.round(v * 1e9) / 1e9), [50, 78])
+  assert.ok(Math.abs(bottom.matrix[1] - 1) < 1e-9, 'turned a quarter')
+  assert.equal(bottom.tint, 'rgba(0, 0, 0, 0.4)')
+  assert.equal(middle.tint, 'rgba(0, 0, 0, 0.2)')
+  assert.equal(top.tint, undefined)
+  assert.deepEqual(bottom.crop, [0, 0, 10, 6])
+})
+
+test('spriteStack fills the gaps when scaled up, and pitch flattens and spaces slices as seen from that height', () => {
+  const sheet = stackSheet({ slices: 2, size: [10, 10] })
+  assert.equal(make(spriteStack({ sheet, src: 'car', scale: 4 })).evaluate(0).length, 8)
+  assert.equal(make(spriteStack({ sheet, src: 'car', scale: 4, fill: 1 })).evaluate(0).length, 2)
+  const [low, high] = /** @type {any[]} */ (make(spriteStack({ sheet, src: 'car', pitch: 30, fill: 1 })).evaluate(0))
+  assert.ok(Math.abs(low.matrix[3] - 0.5) < 1e-9, 'flattened by sin 30')
+  assert.ok(Math.abs((low.matrix[5] - high.matrix[5]) - Math.cos(Math.PI / 6)) < 1e-9, 'a slice steps up by cos 30')
+  assert.equal(verify(make(spriteStack({ sheet, src: 'car', angle: t => t * 90, scale: 3 }))).ok, true)
+  assert.throws(() => spriteStack({ sheet: /** @type {any} */ ({}), src: 'x' }), /stackSheet/)
 })

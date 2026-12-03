@@ -4,7 +4,14 @@ import { layoutText } from './text-layout.js'
 import { STRIDE } from '../core/nodes.js'
 import { hash } from '../core/hash.js'
 import { openVideo } from '../addons/media.js'
+import { parse } from '../addons/color.js'
 import { makeSurface, pngOf, pixelHash, comparePixels } from './pixels.js'
+import {
+  MATRIX_EFFECTS, TABLE_EFFECTS, colorMatrix, channelTables, applyMatrix, applyTables, applyCube, applyKey, keyOf, shadowMatrix, harden,
+  ditherOf, applyDither, applyPixelate,
+} from './grade.js'
+import { lightingOf, applyLighting, heightOf } from './lighting.js'
+import { packWarps, applyWarp, pinInverse, applyPin, applyLightWrap } from './warp.js'
 
 /** @typedef {import('../core/scene.js').Scene} Scene */
 /** @typedef {import('../core/scene.js').DisplayItem} DisplayItem */
@@ -79,6 +86,79 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
     s.ctx.globalCompositeOperation = 'source-over'
     s.ctx.clearRect(0, 0, canvas.width, canvas.height)
     return s
+  }
+
+  // While a lighting effect draws its normal map, pictures turn their normals with them; null otherwise.
+  /** @type {{ flipY: boolean } | null} */
+  let normalMode = null
+  /** @type {Map<string, Surface>} */
+  const turnedNormals = new Map()
+
+  /**
+   * A normal map as a picture drawn through `m` shows it: each normal turned by the picture's axes, so a sprite that
+   * turns or mirrors keeps its light on the side the light is on. Returns the picture itself when it is not turned.
+   * @param {string} src @param {CanvasImageSource & { width: number, height: number }} img @param {readonly number[]} m
+   */
+  function normalsAsDrawn(src, img, m) {
+    if (!normalMode) return img
+    const xl = Math.hypot(m[0], m[1]) || 1
+    const yl = Math.hypot(m[2], m[3]) || 1
+    const [ax, ay, bx, by] = [m[0] / xl, m[1] / xl, m[2] / yl, m[3] / yl]
+    if (Math.abs(ax - 1) < 1e-6 && Math.abs(ay) < 1e-6 && Math.abs(bx) < 1e-6 && Math.abs(by - 1) < 1e-6) return img
+    const key = `${src}
+${[ax, ay, bx, by].map(v => v.toFixed(4)).join(' ')}
+${normalMode.flipY}`
+    let out = turnedNormals.get(key)
+    if (out) return out
+    out = makeSurface(img.width, img.height)
+    const c = /** @type {Context} */ (out.getContext('2d', { willReadFrequently: true }))
+    c.drawImage(img, 0, 0)
+    const image = c.getImageData(0, 0, img.width, img.height)
+    const d = image.data
+    const flip = normalMode.flipY ? -1 : 1
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue
+      const nx = d[i] / 127.5 - 1
+      const ny = (d[i + 1] / 127.5 - 1) * flip
+      d[i] = ((ax * nx + bx * ny) * 0.5 + 0.5) * 255
+      d[i + 1] = ((ay * nx + by * ny) * flip * 0.5 + 0.5) * 255
+    }
+    c.putImageData(image, 0, 0)
+    if (turnedNormals.size >= 64) turnedNormals.delete(/** @type {string} */ (turnedNormals.keys().next().value))
+    turnedNormals.set(key, out)
+    return out
+  }
+
+  // Tinted copies of whole images, made once per image and colour and reused for every crop of them.
+  /** @type {Map<string, Surface>} */
+  const tinted = new Map()
+
+  /**
+   * The image multiplied by a CSS colour, whose alpha is how much of it applies.
+   * @param {string} src @param {CanvasImageSource & { width: number, height: number }} img @param {string} tint
+   */
+  function tintedImage(src, img, tint) {
+    const key = `${src}
+${tint}`
+    let out = tinted.get(key)
+    if (out) return out
+    out = makeSurface(img.width, img.height)
+    const c = /** @type {Context} */ (out.getContext('2d', { willReadFrequently: true }))
+    c.drawImage(img, 0, 0)
+    // Per pixel rather than a multiply blend, which would also change the alpha of soft edges.
+    const [r, g, b, a] = parse(tint)
+    const k = [1 - a + r * a, 1 - a + g * a, 1 - a + b * a]
+    const image = c.getImageData(0, 0, img.width, img.height)
+    const d = image.data
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] *= k[0]
+      d[i + 1] *= k[1]
+      d[i + 2] *= k[2]
+    }
+    c.putImageData(image, 0, 0)
+    if (tinted.size >= 64) tinted.delete(/** @type {string} */ (tinted.keys().next().value))
+    tinted.set(key, out)
+    return out
   }
 
   /** @param {Path} path */
@@ -206,7 +286,7 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
       content.ctx.globalCompositeOperation = mode === 'alpha-inverted' ? 'destination-out' : 'destination-in'
       content.ctx.drawImage(mask.canvas, 0, 0)
     }
-    if (layer.effects) for (const effect of layer.effects) applyEffect(content, effect, layer.t ?? 0, depth)
+    if (layer.effects) for (const effect of layer.effects) applyEffect(content, effect, layer.t ?? 0, depth, c)
     c.setTransform(1, 0, 0, 1, 0, 0)
     c.globalAlpha = layer.opacity
     c.globalCompositeOperation = composite(layer.blend)
@@ -217,9 +297,9 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
    * One effect on a layer's surface, as close to the WebGL2 renderer as Canvas 2D allows: blur and the glows use the
    * canvas blur filter, and the glow's threshold is approximated with a contrast filter.
    * @param {{ canvas: Surface, ctx: Context }} target @param {import('../core/scene.js').ResolvedEffect} effect
-   * @param {number} t @param {number} depth
+   * @param {number} t @param {number} depth @param {Context} backdrop What the layer is drawn onto, for light wrap.
    */
-  function applyEffect(target, effect, t, depth) {
+  function applyEffect(target, effect, t, depth, backdrop) {
     const temp = surface(depth * 3 + 1)
     const tc = temp.ctx
     const w = canvas.width
@@ -240,7 +320,115 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
       tc.drawImage(target.canvas, 0, 0)
       tc.globalCompositeOperation = 'source-over'
     }
+    // Colour effects run on the layer's pixels, which getImageData gives without premultiplied alpha.
+    const graded = (/** @type {(data: Uint8ClampedArray) => void} */ change) => {
+      const image = target.ctx.getImageData(0, 0, w, h)
+      change(image.data)
+      target.ctx.putImageData(image, 0, 0)
+    }
+    // The layer's shape into temp through a transform, blurred, then hardened by spread.
+    const shape = (/** @type {number[]} */ m, /** @type {number} */ radius, /** @type {number} */ spread) => {
+      tc.setTransform(m[0], m[1], m[2], m[3], m[4] * scale, m[5] * scale)
+      tc.filter = radius > 0 ? `blur(${radius * scale}px)` : 'none'
+      tc.drawImage(target.canvas, 0, 0)
+      tc.filter = 'none'
+      tc.setTransform(1, 0, 0, 1, 0, 0)
+      if (spread > 0) {
+        const image = tc.getImageData(0, 0, w, h)
+        const d = image.data
+        for (let i = 3; i < d.length; i += 4) d[i] = harden(d[i] / 255, spread) * 255
+        tc.putImageData(image, 0, 0)
+      }
+    }
+    if (MATRIX_EFFECTS.has(effect.type)) return graded(data => applyMatrix(data, colorMatrix(effect)))
+    if (TABLE_EFFECTS.has(effect.type)) return graded(data => applyTables(data, channelTables(effect)))
     switch (effect.type) {
+      case 'lut':
+        graded(data => applyCube(data, effect.cube, effect.amount))
+        break
+      case 'chromaKey': {
+        const key = keyOf(effect)
+        graded(data => applyKey(data, key))
+        break
+      }
+      case 'shadow':
+        shape(shadowMatrix(effect), effect.blur, effect.spread)
+        tc.globalCompositeOperation = 'source-in'
+        tc.fillStyle = effect.color
+        tc.fillRect(0, 0, w, h)
+        tc.globalCompositeOperation = 'source-over'
+        put('destination-over', 1)
+        break
+      case 'pixelate':
+        graded(data => applyPixelate(data, w, h, Math.max(1, Math.round(effect.size * scale))))
+        break
+      case 'distort': {
+        const { packed, count } = packWarps(effect.warps, scale)
+        if (count > 0) graded(data => applyWarp(data, w, h, packed, count))
+        break
+      }
+      case 'cornerPin': {
+        const size = /** @type {[number, number]} */ ([w / scale, h / scale])
+        const inv = pinInverse(effect, scale, size)
+        const box = (effect.box ?? [0, 0, size[0], size[1]]).map((/** @type {number} */ v) => v * scale)
+        graded(data => applyPin(data, w, h, inv, box))
+        break
+      }
+      case 'lightWrap': {
+        // The backdrop and the layer, each blurred by the same radius, read back before temp is reused.
+        const softly = (/** @type {Surface} */ source) => {
+          tc.clearRect(0, 0, w, h)
+          tc.filter = effect.radius > 0 ? `blur(${effect.radius * scale}px)` : 'none'
+          tc.drawImage(source, 0, 0)
+          tc.filter = 'none'
+          return tc.getImageData(0, 0, w, h).data
+        }
+        const behind = softly(backdrop.canvas)
+        const soft = softly(target.canvas)
+        graded(data => applyLightWrap(data, behind, soft, effect.amount))
+        break
+      }
+      case 'lighting': {
+        const setup = lightingOf(effect, scale)
+        // The buffers lighting reads, each drawn into temp and read back before the next.
+        const read = () => tc.getImageData(0, 0, w, h).data
+        /** @param {DisplayItem[]} items */
+        const drawn = items => {
+          tc.clearRect(0, 0, w, h)
+          drawItems(tc, items, depth + 1)
+          tc.setTransform(1, 0, 0, 1, 0, 0)
+          tc.globalAlpha = 1
+          tc.globalCompositeOperation = 'source-over'
+          return read()
+        }
+        const height = setup.bevel > 0 && setup.depth > 0 ? heightOf(target.ctx.getImageData(0, 0, w, h).data, w, h, setup.bevel) : null
+        normalMode = { flipY: setup.flipY }
+        let normals = null
+        try {
+          normals = Array.isArray(effect.normals) ? drawn(effect.normals) : null
+        } finally {
+          normalMode = null
+        }
+        const occluders = Array.isArray(effect.occluders) ? drawn(effect.occluders) : null
+        graded(data => applyLighting(data, w, h, setup, { height, normals, occluders }))
+        break
+      }
+      case 'dither': {
+        const d = ditherOf(effect)
+        graded(data => applyDither(data, w, d, Math.max(1, effect.size * scale)))
+        break
+      }
+      case 'innerShadow':
+        // Shade is where the moved shape does not reach, inside the layer's own shape.
+        shape([1, 0, 0, 1, effect.x, effect.y], effect.blur, effect.spread)
+        tc.globalCompositeOperation = 'source-out'
+        tc.fillStyle = effect.color
+        tc.fillRect(0, 0, w, h)
+        tc.globalCompositeOperation = 'destination-in'
+        tc.drawImage(target.canvas, 0, 0)
+        tc.globalCompositeOperation = 'source-over'
+        put(composite(effect.blend), 1)
+        break
       case 'blur':
         tc.filter = `blur(${effect.radius * scale}px)`
         tc.drawImage(target.canvas, 0, 0)
@@ -396,8 +584,9 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
    * @param {Context} c @param {DisplayItem & { type: 'mesh' }} item
    */
   function drawMesh(c, item) {
-    const img = images.get(item.src)
-    if (!img) throw new Error(`canvas2d: image "${item.src}" is not loaded; list it in the scene's assets.images`)
+    const loaded = images.get(item.src)
+    if (!loaded) throw new Error(`canvas2d: image "${item.src}" is not loaded; list it in the scene's assets.images`)
+    const img = normalsAsDrawn(item.src, item.tint === undefined ? loaded : tintedImage(item.src, loaded, item.tint), item.matrix)
     const { points: P, uvs: U, triangles: T } = item
     const base = c.getTransform()
     c.imageSmoothingEnabled = item.smooth !== false
@@ -465,8 +654,9 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
         drawText(c, fill === undefined ? item : { ...item, fill })
         break
       case 'image': {
-        const img = images.get(item.src)
-        if (!img) throw new Error(`canvas2d: image "${item.src}" is not loaded; list it in the scene's assets.images`)
+        const loaded = images.get(item.src)
+        if (!loaded) throw new Error(`canvas2d: image "${item.src}" is not loaded; list it in the scene's assets.images`)
+        const img = normalsAsDrawn(item.src, item.tint === undefined ? loaded : tintedImage(item.src, loaded, item.tint), item.matrix)
         c.imageSmoothingEnabled = item.smooth !== false
         if (item.crop) {
           const [sx, sy, sw, sh] = item.crop
@@ -593,6 +783,8 @@ export function canvas2d(canvas, { scale = 1, willReadFrequently = false, assets
   function dispose() {
     surfaces.length = 0
     widths.clear()
+    tinted.clear()
+    turnedNormals.clear()
     if (!assets) {
       images.clear()
       videos.clear()

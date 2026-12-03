@@ -1,5 +1,5 @@
 import { at } from './math.js'
-import { path as newPath } from './path.js'
+import { path as newPath, pathBounds } from './path.js'
 import { COMMON, KIND_PROPS, STRIDE, EFFECTS, TRANSITIONS, isNode } from './nodes.js'
 import { Timeline, sealTimeline, snap } from './timeline.js'
 import { markers as makeMarkers } from './markers.js'
@@ -24,7 +24,7 @@ import { guarded, context } from './guard.js'
  *   baseline?: string, fill?: string | Gradient, stroke?: string | Gradient, strokeWidth?: number, lineHeight?: number,
  *   width?: number, units?: string[], offsets?: Required<Omit<UnitStyle, 'fill'>>[] & { fill?: string }[], blend?: string }
  *   | { id: string, type: 'image', matrix: Matrix, opacity: number, src: string, w?: number, h?: number,
- *   crop?: readonly [number, number, number, number], smooth?: false, blend?: string }
+ *   crop?: readonly [number, number, number, number], smooth?: false, tint?: string, blend?: string }
  *   | { id: string, type: 'video', matrix: Matrix, opacity: number, src: string, time: number, w?: number, h?: number,
  *   crop?: readonly [number, number, number, number], smooth?: false, blend?: string }
  *   | { id: string, type: 'instances', matrix: Matrix, opacity: number, base: DisplayItem, data: Float32Array | Float64Array,
@@ -34,7 +34,7 @@ import { guarded, context } from './guard.js'
  *   | { id: string, type: 'layer', opacity: number, blend?: string, items?: DisplayItem[], samples?: DisplayItem[][],
  *   matte?: { mode: string, items: DisplayItem[] }, effects?: ResolvedEffect[], t?: number }
  *   | { id: string, type: 'mesh', matrix: Matrix, opacity: number, src: string, points: ArrayLike<number>,
- *   uvs: ArrayLike<number>, triangles: ArrayLike<number>, smooth?: false, blend?: string }
+ *   uvs: ArrayLike<number>, triangles: ArrayLike<number>, smooth?: false, tint?: string, blend?: string }
  *   | { id: string, type: 'transition', opacity: number, progress: number, effect: string | { glsl: string },
  *   params: Record<string, number | number[]>, from: DisplayItem[], to: DisplayItem[], box?: [number, number, number, number],
  *   blend?: string }
@@ -368,13 +368,30 @@ function walk(node, t, parent, parentOpacity, scope, name, state) {
     const layer = { id, type: 'layer', opacity }
     if (blend !== undefined && blend !== 'normal') layer.blend = blend
     if (blur) {
-      const { samples = 8, shutter = 1 / 60 } = blur
-      layer.samples = Array.from({ length: samples }, (_, k) => {
-        /** @type {DisplayItem[]} */
-        const list = []
-        children(t + shutter * (k / (samples - 1) - 0.5), list, 1)
-        return list
-      })
+      const { samples = 8, shutter = 1 / 60, max = 32, step = 2 } = blur
+      /** @type {DisplayItem[]} */
+      const first = []
+      /** @type {DisplayItem[]} */
+      const last = []
+      let n = samples
+      if (samples === 'auto') {
+        children(t - shutter / 2, first, 1)
+        children(t + shutter / 2, last, 1)
+        n = Math.min(max, Math.ceil(travel(first, last) / step) + 1)
+      }
+      if (n < 2) {
+        layer.items = []
+        children(t, layer.items, 1)
+      } else {
+        layer.samples = Array.from({ length: n }, (_, k) => {
+          if (samples === 'auto' && k === 0) return first
+          if (samples === 'auto' && k === n - 1) return last
+          /** @type {DisplayItem[]} */
+          const list = []
+          children(t + shutter * (k / (n - 1) - 0.5), list, 1)
+          return list
+        })
+      }
     } else {
       layer.items = []
       children(t, layer.items, 1)
@@ -387,6 +404,17 @@ function walk(node, t, parent, parentOpacity, scope, name, state) {
       layer.matte = { mode: matte.mode ?? 'alpha', items }
     }
     if (effects) {
+      // A node given to an effect, such as a normal map or the shapes that cast shadows, is drawn in the group's
+      // place and time into a list of its own.
+      for (const effect of effects) {
+        for (const [key, value] of Object.entries(effect)) {
+          if (!isNode(value)) continue
+          /** @type {DisplayItem[]} */
+          const items = []
+          walk(/** @type {Node} */ (value), hasTime ? read(props, o, 'time', t) : t, transform(parent, props, o, t), 1, inner, `${name}#${effect.type}.${key}`, { ...state, out: items })
+          effect[key] = items
+        }
+      }
       layer.effects = effects
       layer.t = t
     }
@@ -515,6 +543,8 @@ function walk(node, t, parent, parentOpacity, scope, name, state) {
       const crop = read(props, o, 'crop', t)
       if (crop !== undefined) image.crop = crop
       if (read(props, o, 'smooth', t) === false) image.smooth = false
+      const tint = read(props, o, 'tint', t)
+      if (tint !== undefined) image.tint = tint
       item = image
       break
     }
@@ -529,6 +559,8 @@ function walk(node, t, parent, parentOpacity, scope, name, state) {
       /** @type {DisplayItem & { type: 'mesh' }} */
       const meshItem = { id, type: 'mesh', matrix, opacity, src: read(props, o, 'src', t), points, uvs, triangles }
       if (read(props, o, 'smooth', t) === false) meshItem.smooth = false
+      const tint = read(props, o, 'tint', t)
+      if (tint !== undefined) meshItem.tint = tint
       item = meshItem
       break
     }
@@ -568,6 +600,74 @@ function walk(node, t, parent, parentOpacity, scope, name, state) {
 }
 
 /**
+ * The farthest any drawn point moves between two lists of the same items, in scene px: each item's box corners
+ * through both matrices. Lists whose items do not line up count as moving without limit.
+ * @param {DisplayItem[]} a @param {DisplayItem[]} b
+ * @returns {number}
+ */
+function travel(a, b) {
+  if (a.length !== b.length) return Infinity
+  let most = 0
+  for (let i = 0; i < a.length; i++) {
+    const p = a[i]
+    const q = b[i]
+    if (p.type !== q.type) return Infinity
+    if (p.type === 'layer' && q.type === 'layer') {
+      most = Math.max(most, travel(p.items ?? p.samples?.[0] ?? [], q.items ?? q.samples?.at(-1) ?? []))
+      continue
+    }
+    if (p.type === 'transition' && q.type === 'transition') {
+      most = Math.max(most, travel(p.from, q.from), travel(p.to, q.to))
+      continue
+    }
+    if (p.type === 'layer' || p.type === 'transition' || q.type === 'layer' || q.type === 'transition') return Infinity
+    const box = boxOf(p)
+    const m = p.matrix
+    const n = q.matrix
+    for (const x of [box[0], box[2]]) {
+      for (const y of [box[1], box[3]]) {
+        most = Math.max(most, Math.hypot(n[0] * x + n[2] * y + n[4] - (m[0] * x + m[2] * y + m[4]), n[1] * x + n[3] * y + n[5] - (m[1] * x + m[3] * y + m[5])))
+      }
+    }
+    if (p.type === 'instances' && q.type === 'instances') {
+      if (p.data.length !== q.data.length) return Infinity
+      for (let k = 0; k < p.data.length; k += STRIDE) {
+        const [x0, y0, x1, y1] = [p.data[k], p.data[k + 1], q.data[k], q.data[k + 1]]
+        most = Math.max(most, Math.hypot(n[0] * x1 + n[2] * y1 + n[4] - (m[0] * x0 + m[2] * y0 + m[4]), n[1] * x1 + n[3] * y1 + n[5] - (m[1] * x0 + m[3] * y0 + m[5])))
+      }
+    }
+  }
+  return most
+}
+
+/**
+ * An item's box in its own space, as far as the scene knows it without measuring text or loading pictures.
+ * @param {Exclude<DisplayItem, { type: 'layer' | 'transition' }>} item
+ * @returns {[number, number, number, number]}
+ */
+function boxOf(item) {
+  switch (item.type) {
+    case 'shape':
+      return pathBounds(item.path) ?? [0, 0, 0, 0]
+    case 'image':
+    case 'video':
+      return [0, 0, item.w ?? item.crop?.[2] ?? 0, item.h ?? item.crop?.[3] ?? 0]
+    case 'mesh': {
+      let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
+      for (let k = 0; k < item.points.length; k += 2) {
+        x0 = Math.min(x0, item.points[k])
+        y0 = Math.min(y0, item.points[k + 1])
+        x1 = Math.max(x1, item.points[k])
+        y1 = Math.max(y1, item.points[k + 1])
+      }
+      return x0 <= x1 ? [x0, y0, x1, y1] : [0, 0, 0, 0]
+    }
+    default:
+      return [0, 0, 0, 0]
+  }
+}
+
+/**
  * Effects with their defaults filled in and every parameter read at t, or null when there are none.
  * @param {ReadonlyArray<Record<string, any>> | undefined} effects @param {number} t @param {string} id
  * @returns {ResolvedEffect[] | null}
@@ -583,7 +683,13 @@ function resolveEffects(effects, t, id) {
     for (const key of Object.keys(effect)) {
       if (key !== 'type' && !(key in defaults)) throw new RangeError(`node "${id}": effect ${effect.type} has no "${key}". It takes ${Object.keys(defaults).join(', ')}`)
     }
-    for (const [key, fallback] of Object.entries(defaults)) out[key] = at(effect[key] ?? fallback, t)
+    for (const [key, fallback] of Object.entries(defaults)) {
+      const value = at(effect[key] ?? fallback, t)
+      // A list of plain objects, such as lights, has its own Values read too.
+      out[key] = Array.isArray(value) && value.some(v => v !== null && typeof v === 'object' && !Array.isArray(v) && !isNode(v))
+        ? value.map(v => (v !== null && typeof v === 'object' && !Array.isArray(v) && !isNode(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, at(x, t)])) : v))
+        : value
+    }
     return out
   })
 }

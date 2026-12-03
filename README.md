@@ -63,10 +63,14 @@ verify(intro, { fps: 30 }) // { ok: true, frames: 90, mismatches: [], diffs: [] 
   that give the same numbers on every machine.
 - Scenes: nodes, timelines, components, blend modes, mattes, time remapping, motion blur, image effects, transitions.
 - Renderers: Canvas 2D, SVG and WebGL2, with PNG, PNG sequence and sprite sheet export.
-- 2D animation: cel animation with exposure sheets and palettes, a multiplane camera, cloners, particles, skeletal rigs
-  with IK, keyforms, mesh deformation, and tracing scanned line art.
+- Look: grading (levels, curves, LUTs, tint, keying), drop, contact and cast shadows, cel tone and highlight, 2D
+  lighting with normal maps and cast shadows, pixel art dithering, and distortions.
+- 2D animation: cel animation with exposure sheets and palettes, sprite stacks, a multiplane camera, cloners,
+  particles, skeletal rigs with IK, characters from SVG parts, keyforms, mesh deformation, brush strokes, and tracing
+  scanned line art with colour lines.
 - Simulation: seekable simulations with snapshots, rigid body physics, state machines, and games with recorded input.
-- Media: frame-exact MP4 footage through WebCodecs, music analysis with beat tracking, and timeline edits.
+- Media: frame-exact MP4 footage through WebCodecs, tracking data and corner pins, captions from transcripts, music
+  analysis with beat tracking, and timeline edits.
 - Adapters for Rapier, Lottie, Rive, three.js and PixiJS.
 
 ## Modules
@@ -75,7 +79,7 @@ verify(intro, { fps: 30 }) // { ok: true, frames: 90, mismatches: [], diffs: [] 
 |---|---|
 | `motlab.js` | The core: values, nodes, scenes, `verify`, `simulate` |
 | `motlab.js/renderer/<name>` | `canvas2d`, `svg`, `webgl2` |
-| `motlab.js/addons/<name>` | `color`, `path`, `text`, `dom`, `player`, `cel`, `camera`, `clone`, `particles`, `rig`, `deform`, `physics`, `machine`, `audio`, `media`, `edit`, `input`, `game`, `fx`, `trace` |
+| `motlab.js/addons/<name>` | `color`, `path`, `text`, `dom`, `player`, `cel`, `camera`, `clone`, `particles`, `rig`, `deform`, `physics`, `machine`, `audio`, `media`, `edit`, `input`, `game`, `fx`, `trace`, `tracking`, `parts` |
 | `motlab.js/adapters/<name>` | `rapier`, `lottie`, `rive`, `three`, `pixi`, `canvas` |
 
 Without a bundler, import the files directly (`./src/index.js`, `./src/addons/player.js`) or map `motlab.js` in an
