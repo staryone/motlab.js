@@ -458,6 +458,10 @@ export function svg(target) {
    */
   function pinned(group, effect, defs, nextId) {
     const [bx, by, bw, bh] = effect.box ?? [0, 0, size[0], size[1]]
+    if (!(bw > 0 && bh > 0)) throw new RangeError('cornerPin: box width and height must be above 0')
+    if (!Array.isArray(effect.to) || effect.to.length !== 4) {
+      throw new TypeError('cornerPin: to must be four corners [x, y], clockwise from the top left')
+    }
     const to = /** @type {import('../addons/tracking.js').Quad} */ (effect.to.map((/** @type {number[]} */ p) => [p[0], p[1]]))
     const h = homography([[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]], to)
     const id = nextId()

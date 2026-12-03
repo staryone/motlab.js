@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { scene, group, rect, image, track } from '../src/index.js'
+import { scene, group, rect, image, video, draw, track, verify } from '../src/index.js'
+import { videoItems } from '../src/renderer/canvas2d.js'
 import { lighting, pointLight, sunLight, spotLight } from '../src/addons/fx.js'
 import { EFFECTS } from '../src/core/nodes.js'
 import { lightingOf, shadowMap, visibility, sunLine, applyLighting, heightOf, boxRadii, RAYS } from '../src/renderer/lighting.js'
@@ -135,4 +136,31 @@ test('lighting reads each light\'s Values at t and draws the nodes it is given i
   assert.ok(Array.isArray(fx.occluders) && fx.occluders[0].type === 'shape')
   assert.equal(fx.occluders[0].matrix[4], 10, 'drawn where the group is')
   assert.ok(Array.isArray(fx.normals))
+})
+
+test('effect nodes participate in scene indexing, overrides, verify() draw checks and video preparation', () => {
+  assert.throws(() => scene({
+    duration: 1, size: [50, 50],
+    root: group({ effects: [lighting({ lights: [], occluders: rect({ id: 'dup', w: 5, h: 5 }) })] }, [rect({ id: 'dup', w: 10, h: 10 })]),
+  }), /used twice/)
+
+  const s = scene({
+    duration: 1, size: [50, 50],
+    assets: { videos: { mask: './mask.mp4' } },
+    root: group({ effects: [lighting({ lights: [], occluders: group({}, [rect({ id: 'wall', x: 5, w: 5, h: 5 }), video({ src: 'mask', w: 10, h: 10 })]) })] }, [rect({ w: 10, h: 10 })]),
+  })
+  const list = s.evaluate(0.5, { overrides: { 'wall.x': 25 } })
+  const fx = list[0].type === 'layer' ? list[0].effects?.[0] : null
+  assert.equal(fx?.occluders[0].matrix[4], 25)
+  assert.equal(videoItems(list).length, 1, 'videoItems finds videos nested inside effect nodes')
+
+  let counter = 0
+  const impure = scene({
+    duration: 1, size: [50, 50],
+    root: group({ effects: [lighting({ lights: [], normals: draw({ id: 'bad', draw: ctx => ctx.fillRect(++counter, 0, 1, 1) }) })] }, [rect({ w: 10, h: 10 })]),
+  })
+  assert.equal(verify(impure, { fps: 10 }).ok, false)
+
+  assert.throws(() => setupOf({ lights: [], shininess: 0 }), /shininess above 0/)
+  assert.throws(() => setupOf({ lights: [], specular: -1 }), /specular must be 0 or more/)
 })

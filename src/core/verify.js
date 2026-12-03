@@ -96,6 +96,13 @@ function recordDraws(list, size, logs = []) {
   for (const item of list) {
     if (item.type === 'layer') {
       for (const nested of [item.items ?? [], ...(item.samples ?? []), item.matte?.items ?? []]) recordDraws(nested, size, logs)
+      for (const effect of item.effects ?? []) {
+        for (const value of Object.values(effect)) {
+          if (Array.isArray(value) && value.length > 0 && value[0] && typeof value[0].type === 'string') {
+            recordDraws(/** @type {DisplayItem[]} */ (value), size, logs)
+          }
+        }
+      }
       continue
     }
     if (item.type === 'transition') {

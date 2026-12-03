@@ -345,7 +345,7 @@ vec3 oklab(vec3 c) {
     dot(l, vec3(0.4122214708, 0.5363325363, 0.0514459929)),
     dot(l, vec3(0.2119034982, 0.6806995451, 0.1073969566)),
     dot(l, vec3(0.0883024619, 0.2817188376, 0.6299787005)));
-  lms = pow(lms, vec3(1.0 / 3.0));
+  lms = pow(max(vec3(0.0), lms), vec3(1.0 / 3.0));
   return vec3(
     dot(lms, vec3(0.2104542553, 0.793617785, -0.0040720468)),
     dot(lms, vec3(1.9779984951, -2.428592205, 0.4505937099)),
@@ -495,7 +495,7 @@ void main() {
     } else {
       l = vec3(A.x - p.x, A.y - p.y, A.z);
       float across = length(l.xy);
-      if (C.w > 0.0) fade = pow(1.0 - min(1.0, across / C.w), 2.0);
+      if (C.w > 0.0) { float k = 1.0 - min(1.0, across / C.w); fade = k * k; }
       float aim = across > 0.0 ? -dot(l.xy, C.xy) / across : 1.0;
       if (A.w == 2.0) fade *= D.x == D.y ? step(D.x, aim) : smoothstep(D.x, D.y, aim);
       l = normalize(l);
@@ -504,7 +504,10 @@ void main() {
     if (hasOcc == 1 && !self) fade *= visibility(k, p);
     if (fade <= 0.0) continue;
     diffuse += B.rgb * max(0.0, dot(n, l)) * fade;
-    if (specular > 0.0) shine += B.rgb * specular * fade * pow(max(0.0, dot(n, normalize(l + vec3(0.0, 0.0, 1.0)))), shininess);
+    if (specular > 0.0) {
+      float ndoth = dot(n, normalize(l + vec3(0.0, 0.0, 1.0)));
+      if (ndoth > 0.0) shine += B.rgb * specular * fade * pow(ndoth, shininess);
+    }
   }
   vec3 s = c.rgb / c.a;
   color = vec4(clamp(s * diffuse + shine, 0.0, 1.0) * c.a, c.a);

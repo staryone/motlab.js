@@ -1,6 +1,6 @@
-// A character, or anything with moving parts, from one SVG and its rig.json: each top-level <g id> named in rig.json is
-// one part, turned about its pivot after its parent, as motlab-assets' kits describe them. The SVG is read as text, so
-// it works without a page, and each part stays a vector picture for the SVG renderer.
+// A character, or anything with moving parts, from one SVG and a parts descriptor: each top-level <g id> named in
+// the parts list is turned about its pivot after its parent. The SVG is read as text, so it works without a page, and
+// each part stays a vector picture for the SVG renderer.
 import { group, image } from '../core/nodes.js'
 
 /** @typedef {import('../core/nodes.js').Node} Node */
@@ -34,15 +34,21 @@ function children(text, from) {
     const lt = text.indexOf('<', i)
     if (lt < 0) break
     if (text.startsWith('<!--', lt)) {
-      i = text.indexOf('-->', lt) + 3
+      const end = text.indexOf('-->', lt + 4)
+      if (end < 0) throw new TypeError('svgParts: unclosed comment in SVG')
+      i = end + 3
       continue
     }
     if (text.startsWith('<![CDATA[', lt)) {
-      i = text.indexOf(']]>', lt) + 3
+      const end = text.indexOf(']]>', lt + 9)
+      if (end < 0) throw new TypeError('svgParts: unclosed CDATA section in SVG')
+      i = end + 3
       continue
     }
     if (text.startsWith('<?', lt) || text.startsWith('<!', lt)) {
-      i = text.indexOf('>', lt) + 1
+      const end = text.indexOf('>', lt + 2)
+      if (end < 0) throw new TypeError('svgParts: unclosed declaration in SVG')
+      i = end + 1
       continue
     }
     const gt = tagEnd(text, lt)
@@ -107,9 +113,9 @@ function invert(m) {
 const read = (v, t, fallback) => (v === undefined ? fallback : typeof v === 'function' ? /** @type {(t: number) => T} */ (v)(t) : v)
 
 /**
- * Reads an SVG whose parts are top-level groups with ids, and the rig.json that names them back to front, each with a
- * pivot in the SVG's units and an optional parent. Each part becomes one picture of the whole viewBox with only that
- * part showing, so pieces stay where the artist drew them.
+ * Reads an SVG whose parts are top-level groups with ids, and a parts descriptor ({ parts: [{ id, pivot, parent }] })
+ * that names them back to front, each with a pivot in the SVG's units and an optional parent. Each part becomes one
+ * picture of the whole viewBox with only that part showing, so pieces stay where the artist drew them.
  * @param {string} svg The SVG file's text.
  * @param {{ parts: ReadonlyArray<{ id: string, pivot?: readonly [number, number], parent?: string }> }} rigJson
  * @param {{ res?: number, prefix?: string }} [options] res is px per SVG unit the pictures are rasterized at, for
@@ -139,6 +145,16 @@ export function svgParts(svg, rigJson, { res = 2, prefix = 'part' } = {}) {
     if (!groups.has(p.id)) throw new RangeError(`svgParts: rig.json names "${p.id}", but the SVG has no top-level <g id="${p.id}">`)
     if (p.parent !== undefined && !named.has(p.parent)) throw new RangeError(`svgParts: part "${p.id}" has parent "${p.parent}", which rig.json does not name`)
   }
+  const byId = new Map(list.map(p => [p.id, p]))
+  for (const p of list) {
+    const seen = new Set([p.id])
+    let cur = p.parent
+    while (cur !== undefined) {
+      if (seen.has(cur)) throw new RangeError(`svgParts: parent cycle involving "${cur}"`)
+      seen.add(cur)
+      cur = byId.get(cur)?.parent
+    }
+  }
   // The root at the raster size, with every named part hidden except those `keep` lets through.
   const [, , vw, vh] = viewBox
   const root = rootTag.replace(/\s(width|height)\s*=\s*(["']).*?\2/g, '').replace(/^<svg/, `<svg width="${vw * res}" height="${vh * res}"${attr('viewBox') ? '' : ` viewBox="${viewBox.join(' ')}"`}${/\sxmlns\s*=/.test(rootTag) ? '' : ' xmlns="http://www.w3.org/2000/svg"'}`)
@@ -164,7 +180,6 @@ export function svgParts(svg, rigJson, { res = 2, prefix = 'part' } = {}) {
   const unnamed = top.some(c => !(c.name === 'g' && c.id !== null && named.has(c.id)) && c.name !== 'defs' && c.name !== 'style' && c.name !== 'title' && c.name !== 'desc')
   if (unnamed) images[`${prefix}:rest`] = only(() => false)
   for (const p of list) images[`${prefix}:${p.id}`] = only(id => id === p.id)
-  const byId = new Map(list.map(p => [p.id, p]))
 
   return Object.freeze({
     viewBox: Object.freeze(viewBox),
@@ -172,7 +187,7 @@ export function svgParts(svg, rigJson, { res = 2, prefix = 'part' } = {}) {
     images: Object.freeze(images),
     /**
      * The character as a group whose origin is the SVG's own (0, 0). `pose` turns parts about their pivots after
-     * their parents, as rig.json orders them. With `rig` and `bind`, a part follows a bone of a motlab.js rig instead:
+     * their parents, in the order listed. With `rig` and `bind`, a part follows a bone of a motlab.js rig instead:
      * it moves as the bone has moved since `bindAt`, so IK, drivers and swinging hair all reach the drawing.
      * @param {GroupProps & { pose?: Record<string, PartPose>, rig?: { matrix: (bone: string) => (t: number) => Matrix },
      *   bind?: Record<string, string>, bindAt?: number }} [props]

@@ -130,3 +130,32 @@ test('light wrap screens the blurred backdrop on where the layer\'s edge is soft
   assert.deepEqual([...layer.subarray(8)], [0, 0, 0, 0], 'outside stays empty')
   assert.deepEqual(lightWrap({ radius: 4 }), { type: 'lightWrap', radius: 4 })
 })
+
+test('tracking guards degenerate homographies, missing frames, duplicate timestamps and perspective scale', () => {
+  assert.throws(() => homography([[0, 0], [10, 0], [10, 10], [0, 10]], [[0, 0], [5, 0], [10, 0], [15, 0]]), /in a line/)
+  assert.throws(() => applyHomography([1, 0, 0, 0, 1, 0, 1, 0, -1], 1, 0), /vanishing line/)
+  assert.throws(() => tracking({ width: 100, height: 100, fps: 10, times: [], tracks: {} }), /non-empty times/)
+  assert.throws(() => tracking({ width: 0, height: 100, fps: 10, times: [0], tracks: {} }), /width and height/)
+
+  const edge = tracking({
+    width: 1000, height: 500, fps: 10,
+    times: [0, 0, 0.1],
+    tracks: {
+      empty: { kind: 'points', first: 0, points: [null, null], confidence: [0, 0] },
+      dup: { kind: 'points', first: 0, points: [[10, 20, 10, 20], [30, 40, 30, 40], [50, 60, 50, 60]], confidence: [1, 1, 1] },
+      persp: {
+        kind: 'plane', first: 0,
+        corners: [[400, 200, 500, 200, 500, 300, 400, 300], [350, 150, 550, 150, 600, 350, 300, 350]],
+        confidence: [1, 1],
+      },
+      mask: { kind: 'matte', first: 0, file: './m.mp4', confidence: [] },
+    },
+  })
+  assert.throws(() => edge.point('empty')(0), /no valid frames/)
+  assert.deepEqual(edge.point('dup', 0, { mode: 'blend' })(-0.1), [10, 20])
+  assert.equal(Number.isFinite(edge.follow('dup').scale(0.1)), true)
+  // Perspective plane at frame 1 widens from 100x100 to trapezoid ~250 wide by 200 tall (~5x area -> scale ~2.2).
+  const pScale = edge.follow('persp').scale(0.05)
+  assert.ok(pScale > 2.0 && pScale < 2.5, `expected local Jacobian scale ~2.2, got ${pScale}`)
+  assert.ok(edge.matte('mask').time(0) >= 0)
+})

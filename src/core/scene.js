@@ -242,6 +242,12 @@ function index(node, scope, ids, labels, offset, rate) {
   }
   const inner = node.kind === 'instance' ? `${full}/` : scope
   if (node.props.matte?.node) index(node.props.matte.node, inner, ids, labels, offset, rate)
+  if (Array.isArray(node.props.effects)) {
+    for (const effect of node.props.effects) {
+      if (!effect || typeof effect !== 'object') continue
+      for (const value of Object.values(effect)) if (isNode(value)) index(value, inner, ids, labels, offset, rate)
+    }
+  }
   if (Array.isArray(node.children)) for (const child of node.children) index(child, inner, ids, labels, offset, rate)
 }
 
@@ -621,12 +627,39 @@ function travel(a, b) {
       continue
     }
     if (p.type === 'layer' || p.type === 'transition' || q.type === 'layer' || q.type === 'transition') return Infinity
-    const box = boxOf(p)
     const m = p.matrix
     const n = q.matrix
-    for (const x of [box[0], box[2]]) {
-      for (const y of [box[1], box[3]]) {
-        most = Math.max(most, Math.hypot(n[0] * x + n[2] * y + n[4] - (m[0] * x + m[2] * y + m[4]), n[1] * x + n[3] * y + n[5] - (m[1] * x + m[3] * y + m[5])))
+    if (p.type === 'mesh' && q.type === 'mesh') {
+      if (p.points.length !== q.points.length) return Infinity
+      for (let k = 0; k < p.points.length; k += 2) {
+        const [x0, y0, x1, y1] = [p.points[k], p.points[k + 1], q.points[k], q.points[k + 1]]
+        most = Math.max(most, Math.hypot(n[0] * x1 + n[2] * y1 + n[4] - (m[0] * x0 + m[2] * y0 + m[4]), n[1] * x1 + n[3] * y1 + n[5] - (m[1] * x0 + m[3] * y0 + m[5])))
+      }
+      continue
+    }
+    if (p.type === 'draw' && q.type === 'draw') {
+      if (m[0] !== n[0] || m[1] !== n[1] || m[2] !== n[2] || m[3] !== n[3]) return Infinity
+      most = Math.max(most, Math.hypot(n[4] - m[4], n[5] - m[5]))
+      continue
+    }
+    const bp = boxOf(p)
+    const bq = boxOf(q)
+    const cornersP = [[bp[0], bp[1]], [bp[2], bp[1]], [bp[0], bp[3]], [bp[2], bp[3]]]
+    const cornersQ = [[bq[0], bq[1]], [bq[2], bq[1]], [bq[0], bq[3]], [bq[2], bq[3]]]
+    for (let c = 0; c < 4; c++) {
+      const [x0, y0] = cornersP[c]
+      const [x1, y1] = cornersQ[c]
+      most = Math.max(most, Math.hypot(n[0] * x1 + n[2] * y1 + n[4] - (m[0] * x0 + m[2] * y0 + m[4]), n[1] * x1 + n[3] * y1 + n[5] - (m[1] * x0 + m[3] * y0 + m[5])))
+    }
+    if (p.type === 'text' && q.type === 'text') {
+      if (p.text !== q.text) return Infinity
+      if (p.offsets && q.offsets) {
+        if (p.offsets.length !== q.offsets.length) return Infinity
+        const scale = Math.max(Math.hypot(m[0], m[1]), Math.hypot(m[2], m[3]), Math.hypot(n[0], n[1]), Math.hypot(n[2], n[3]))
+        for (let k = 0; k < p.offsets.length; k++) {
+          const [u, v] = [p.offsets[k], q.offsets[k]]
+          most = Math.max(most, Math.hypot(v.x - u.x, v.y - u.y) * scale)
+        }
       }
     }
     if (p.type === 'instances' && q.type === 'instances') {
@@ -652,6 +685,12 @@ function boxOf(item) {
     case 'image':
     case 'video':
       return [0, 0, item.w ?? item.crop?.[2] ?? 0, item.h ?? item.crop?.[3] ?? 0]
+    case 'text': {
+      const size = /(\d+(?:\.\d+)?)px/i.exec(item.font ?? '')?.[1]
+      const h = size ? Number(size) : 16
+      const w = item.width ?? Math.max(1, item.text.length) * h * 0.6
+      return [-w / 2, -h, w / 2, h]
+    }
     case 'mesh': {
       let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
       for (let k = 0; k < item.points.length; k += 2) {

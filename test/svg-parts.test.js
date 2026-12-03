@@ -60,3 +60,10 @@ test('a part bound to a rig bone moves as the bone has moved since the bind time
   assert.ok(Math.abs(moved[1] - Math.SQRT1_2) < 1e-9, 'turned 45 degrees with the bone')
   assert.throws(() => kit.node({ bind: { head: 'neck' } }), /bind needs the rig/)
 })
+
+test('svgParts rejects unclosed SVG comments or declarations and parent cycles', () => {
+  assert.throws(() => svgParts('<svg viewBox="0 0 10 10"><!-- unclosed', { parts: [{ id: 'a' }] }), /unclosed comment/)
+  assert.throws(() => svgParts('<svg viewBox="0 0 10 10"><![CDATA[ unclosed', { parts: [{ id: 'a' }] }), /unclosed CDATA/)
+  assert.throws(() => svgParts('<svg viewBox="0 0 10 10"><?xml unclosed', { parts: [{ id: 'a' }] }), /unclosed declaration/)
+  assert.throws(() => svgParts(SVG, { parts: [{ id: 'torso', parent: 'head' }, { id: 'head', parent: 'torso' }] }), /parent cycle/)
+})

@@ -304,7 +304,7 @@ rect({ w: 60, h: 90, fill: colours('skin'), stroke: colours('line') })
   an object as slices from bottom to top, each turned by `angle` and lifted up the screen, so a flat picture reads as
   solid when it turns. The node's origin is the middle of the bottom slice and its `scale` is px per voxel. `pitch`
   (degrees above the horizon) flattens and spaces the slices as seen from that height; `shade` darkens the lower
-  slices. `stackSheet` also reads the .stack.json that motlab-assets' slices.py writes.
+  slices. `stackSheet` also accepts a JSON descriptor `{ slices, width, depth, layout, order }`.
 
 ## Camera (motlab.js/addons/camera)
 
@@ -467,11 +467,11 @@ const kiko = svgParts(svgText, rigJson, { res: 2, prefix: 'kiko' })
 scene({ assets: { images: { ...kiko.images } }, root: kiko.node({ x: 400, y: 200, pose: { head: { rotation: t => 8 * Math.sin(t) } } }) })
 ```
 
-- `svgParts(svg, rigJson, { res, prefix })` reads an SVG whose parts are top-level `<g id>` groups and a rig.json that
-  names them back to front, each with a `pivot` in SVG units and an optional `parent`, as motlab-assets' kits describe
-  characters. Each part becomes a picture of the whole viewBox with only that part showing, so pieces stay where the
-  artist drew them. Put `images` in the scene's assets. `res` is px per SVG unit for renderers that rasterize; the SVG
-  renderer keeps the parts as vectors.
+- `svgParts(svg, rigJson, { res, prefix })` reads an SVG whose parts are top-level `<g id>` groups and a parts
+  descriptor `{ parts: [{ id, pivot, parent }] }` listing them back to front, each with a `pivot` in SVG units and an
+  optional `parent`. Each part becomes a picture of the whole viewBox with only that part showing, so pieces stay where
+  the artist drew them. Put `images` in the scene's assets. `res` is px per SVG unit for renderers that rasterize; the
+  SVG renderer keeps the parts as vectors.
 - `node({ pose, rig, bind, bindAt, ...groupProps })`: `pose` turns parts about their pivots after their parents,
   `{ x, y, rotation, scale }` each a Value, rotation in degrees. With a motlab.js `rig` and `bind: { head: 'neck' }`, a
   part follows a bone as it has moved since `bindAt`, so IK, drivers and swinging hair reach the drawing.
@@ -631,7 +631,7 @@ scene({ duration: tighter.duration, assets: { videos: { shot: './shot.mp4' } }, 
 ## Tracking (motlab.js/addons/tracking)
 
 ```js
-const track = tracking(json, { smooth: 1 })   // the parsed <clip>.track.json from motlab's track.py
+const track = tracking(json, { smooth: 1 })   // { width, height, fps, times, tracks }
 group({ ...track.follow('logo', { fit: [0, 0, 1280, 720] }) }, [badge])
 group({ effects: [cornerPin({ box: [0, 0, 400, 240], to: track.plane('screen', { fit: [0, 0, 1280, 720], grow: 2 }) })] }, [ui])
 ```

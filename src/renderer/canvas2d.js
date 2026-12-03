@@ -938,6 +938,13 @@ export function videoItems(list, out = []) {
       if (item.items) videoItems(item.items, out)
       for (const sample of item.samples ?? []) videoItems(sample, out)
       if (item.matte) videoItems(item.matte.items, out)
+      for (const effect of item.effects ?? []) {
+        for (const value of Object.values(effect)) {
+          if (Array.isArray(value) && value.length > 0 && value[0] && typeof value[0].type === 'string') {
+            videoItems(/** @type {DisplayItem[]} */ (value), out)
+          }
+        }
+      }
     } else if (item.type === 'transition') {
       videoItems(item.from, out)
       videoItems(item.to, out)

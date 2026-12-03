@@ -427,9 +427,9 @@ export function sprite({ sheet, src, tag, frame, smooth = sheet?.smooth, ...prop
  */
 
 /**
- * Describes an image of sprite stack slices: the .stack.json that motlab-assets' slices.py writes (its image goes in
- * the scene's assets.images), or any image of `slices` equal slices in a row (layout 'column' for one under another),
- * bottom first (order 'top-first' for exporters that start at the top).
+ * Describes an image of sprite stack slices: a JSON descriptor ({ slices, width, depth, layout, order }) or an image
+ * of `slices` equal slices in a row (layout 'column' for one under another), bottom first (order 'top-first' for
+ * exporters that start at the top). Put the slices image in the scene's assets.images.
  * @param {{ slices: number, width?: number, depth?: number, size?: readonly [number, number], layout?: 'row' | 'column',
  *   order?: 'bottom-first' | 'top-first' }} spec width and depth, or size, are one slice's size in px.
  * @returns {StackSheet}

@@ -526,15 +526,17 @@ export function applyDither(data, width, d, cell) {
  * @param {Uint8ClampedArray} data @param {number} width @param {number} height @param {number} block
  */
 export function applyPixelate(data, width, height, block) {
-  for (let by = 0; by < height; by += block) {
-    for (let bx = 0; bx < width; bx += block) {
+  if (!(block > 0)) throw new RangeError(`pixelate: block must be above 0, got ${block}`)
+  const step = Math.max(1, Math.round(block))
+  for (let by = 0; by < height; by += step) {
+    for (let bx = 0; bx < width; bx += step) {
       let r = 0
       let g = 0
       let b = 0
       let a = 0
       let count = 0
-      const yEnd = Math.min(height, by + block)
-      const xEnd = Math.min(width, bx + block)
+      const yEnd = Math.min(height, by + step)
+      const xEnd = Math.min(width, bx + step)
       for (let y = by; y < yEnd; y++) {
         for (let x = bx; x < xEnd; x++) {
           const i = (y * width + x) * 4

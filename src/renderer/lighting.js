@@ -38,6 +38,7 @@ export function lightingOf(e, scale) {
   if (!Array.isArray(e.lights)) throw new TypeError('lighting: lights must be a list, such as [pointLight({ x, y })]')
   if (e.lights.length > MAX_LIGHTS) throw new RangeError(`lighting: at most ${MAX_LIGHTS} lights, got ${e.lights.length}`)
   if (!(e.bevel >= 0) || !(e.depth >= 0)) throw new RangeError('lighting: bevel and depth must be 0 or more')
+  if (!(e.specular >= 0) || !(e.shininess > 0)) throw new RangeError('lighting: specular must be 0 or more and shininess above 0')
   if (e.normalY !== 'up' && e.normalY !== 'down') throw new RangeError(`lighting: normalY must be 'up' or 'down', got ${e.normalY}`)
   /** @type {Light[]} */
   const lights = e.lights.map((/** @type {Record<string, any>} */ l, /** @type {number} */ i) => {
@@ -347,10 +348,13 @@ export function applyLighting(data, W, H, setup, buffers) {
       if (specular > 0) {
         const hz = lz + 1
         const hl = Math.sqrt(lx * lx + ly * ly + hz * hz) || 1
-        const shine = specular * fade * Math.max(0, (nx * lx + ny * ly + nz * hz) / hl) ** shininess
-        sr[p] += cr * shine
-        sg[p] += cg * shine
-        sb[p] += cb * shine
+        const ndoth = (nx * lx + ny * ly + nz * hz) / hl
+        if (ndoth > 0) {
+          const shine = specular * fade * ndoth ** shininess
+          sr[p] += cr * shine
+          sg[p] += cg * shine
+          sb[p] += cb * shine
+        }
       }
     }
   }

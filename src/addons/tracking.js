@@ -1,6 +1,6 @@
-// Tracking data as Values, so animation sticks to footage: points, planes and a 3D camera from a track file, such as
-// the <clip>.track.json that motlab's track.py, blender/solve.py and `motlab matte` write. Reading is pure, so it runs
-// anywhere a scene does, and a value at time t never depends on what was asked before.
+// Tracking data as Values, so animation sticks to footage: points, planes, mattes and 3D cameras from a JSON track
+// file ({ width, height, fps, times, tracks }). Reading is pure, so it runs anywhere a scene does, and a value at
+// time t never depends on what was asked before.
 
 /**
  * @template T
@@ -44,6 +44,7 @@ function squareTo(q) {
   const dy1 = y1 - y2
   const dy2 = y3 - y2
   const den = dx1 * dy2 - dx2 * dy1
+  if (Math.abs(den) < 1e-12) throw new RangeError('homography: the corners are in a line, so no plane maps onto them')
   const g = (sx * dy2 - dx2 * sy) / den
   const h = (dx1 * sy - sx * dy1) / den
   return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1]
@@ -63,6 +64,7 @@ export const homography = (from, to) => mul(squareTo(to), invert3(squareTo(from)
  */
 export function applyHomography(m, x, y) {
   const w = m[6] * x + m[7] * y + m[8]
+  if (Math.abs(w) < 1e-12) throw new RangeError('applyHomography: point lies on the vanishing line')
   return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w]
 }
 
@@ -122,21 +124,22 @@ const KEY = /** @type {Record<string, string>} */ ({ plane: 'corners', points: '
  */
 
 /**
- * Reads a track file: { width, height, fps, times, tracks: { name: { kind, first, corners | points | matrix,
- * confidence } } }, as motlab's track.py writes it. A frame where a track was lost is filled in between the frames on
- * either side that kept it, rather than copied from the nearest one, so the value does not jump.
+ * Reads a JSON track file: { width, height, fps, times, tracks: { name: { kind, first, corners | points | matrix,
+ * confidence } } }. A frame where a track was lost is filled in between the frames on either side that kept it,
+ * rather than copied from the nearest one, so the value does not jump.
  * @param {any} json The parsed file.
  * @param {{ smooth?: number }} [options] smooth, in frames, averages each value with its neighbours (a Gaussian of
  *   that many frames), to calm a jittery track. 0 by default.
  */
 export function tracking(json, { smooth = 0 } = {}) {
-  if (!json || !Array.isArray(json.times) || typeof json.tracks !== 'object') {
-    throw new TypeError('tracking: pass the parsed track file, with times and tracks')
+  if (!json || !Array.isArray(json.times) || json.times.length === 0 || typeof json.tracks !== 'object') {
+    throw new TypeError('tracking: pass the parsed track file, with non-empty times and tracks')
   }
   if (!(smooth >= 0)) throw new RangeError(`tracking: smooth must be 0 or more frames, got ${smooth}`)
   const times = /** @type {number[]} */ (json.times)
   const width = Number(json.width)
   const height = Number(json.height)
+  if (!(width > 0 && height > 0)) throw new RangeError(`tracking: width and height must be above 0, got ${width} by ${height}`)
   /** @type {Map<string, { kind: string, first: number, values: (number[] | null)[], confidence: number[], raw: any }>} */
   const tracks = new Map()
 
@@ -174,9 +177,11 @@ export function tracking(json, { smooth = 0 } = {}) {
     if (n === 0) throw new RangeError(`tracking: track "${name}" has no frames`)
     const f = frameOf(t)
     const k = Math.min(n - 1, Math.max(0, f - track.first))
-    const v = /** @type {number[]} */ (track.values[k])
+    const v = track.values[k]
+    if (!v) throw new RangeError(`tracking: track "${name}" has no valid frames`)
     if (mode === 'hold' || k + 1 >= n || f + 1 >= times.length || f < track.first) return v
-    const u = Math.min(1, Math.max(0, (t - times[f]) / (times[f + 1] - times[f])))
+    const span = times[f + 1] - times[f]
+    const u = span > 0 ? Math.min(1, Math.max(0, (t - times[f]) / span)) : 0
     const w = /** @type {number[]} */ (track.values[k + 1])
     return v.map((x, i) => x + (w[i] - x) * u)
   }
@@ -208,9 +213,11 @@ export function tracking(json, { smooth = 0 } = {}) {
     if (a.length < 2) return [1, 0, b[0][0] - a[0][0], 0, 1, b[0][1] - a[0][1], 0, 0, 1]
     const ax = a[1][0] - a[0][0]
     const ay = a[1][1] - a[0][1]
+    const aLen = Math.hypot(ax, ay)
+    if (aLen < 1e-9) return [1, 0, b[0][0] - a[0][0], 0, 1, b[0][1] - a[0][1], 0, 0, 1]
     const bx = b[1][0] - b[0][0]
     const by = b[1][1] - b[0][1]
-    const k = Math.hypot(bx, by) / Math.hypot(ax, ay)
+    const k = Math.hypot(bx, by) / aLen
     const th = Math.atan2(by, bx) - Math.atan2(ay, ax)
     const c = k * Math.cos(th)
     const s = k * Math.sin(th)
@@ -278,13 +285,21 @@ export function tracking(json, { smooth = 0 } = {}) {
         const ct = clipTime(o, t)
         const mode = o.mode ?? 'hold'
         const v = raw(name, ct, mode)
-        const kind = get(name).kind
-        const anchor = kind === 'plane' ? pairs(v).reduce((s, p) => [s[0] + p[0] / 4, s[1] + p[1] / 4], [0, 0]) : [v[0], v[1]]
+        const track = get(name)
+        const first = /** @type {number[]} */ (track.values[0])
+        const anchor = track.kind === 'plane' ? pairs(v).reduce((s, p) => [s[0] + p[0] / 4, s[1] + p[1] / 4], [0, 0]) : [v[0], v[1]]
+        const firstAnchor = track.kind === 'plane' ? pairs(first).reduce((s, p) => [s[0] + p[0] / 4, s[1] + p[1] / 4], [0, 0]) : [first[0], first[1]]
         const m = moved(name, ct, mode)
         const fit = typeof o.fit === 'function' ? o.fit(t) : o.fit
         const [sx, sy] = fit ? [fit[2] / width, fit[3] / height] : [1, 1]
         const [x, y] = toScene(o, t, anchor[0], anchor[1])
-        hit = { x, y, rotation: (Math.atan2(m[3] * sy, m[0] * sx) * 180) / Math.PI, scale: Math.sqrt(Math.abs(m[0] * m[4] - m[1] * m[3])) / m[8] }
+        // Measure rotation and area scale from the local Jacobian at the anchor, so perspective planes scale accurately.
+        const p0 = applyHomography(m, firstAnchor[0], firstAnchor[1])
+        const px = applyHomography(m, firstAnchor[0] + 1, firstAnchor[1])
+        const py = applyHomography(m, firstAnchor[0], firstAnchor[1] + 1)
+        const [ux, uy] = [px[0] - p0[0], px[1] - p0[1]]
+        const [vx, vy] = [py[0] - p0[0], py[1] - p0[1]]
+        hit = { x, y, rotation: (Math.atan2(uy * sy, ux * sx) * 180) / Math.PI, scale: Math.sqrt(Math.abs(ux * vy - uy * vx)) }
         if (cache.size > 64) cache.clear()
         cache.set(t, hit)
         return hit
@@ -307,23 +322,24 @@ export function tracking(json, { smooth = 0 } = {}) {
       }
     },
     /**
-     * A matte that motlab matte wrote: its video file, relative to the track file, and a Value of the time in that
-     * video for clip time t. Put the file in the scene's assets.videos and use a video node as a group's luma matte.
+     * A tracked matte video: its file path and a Value of the time in that video for clip time t. Put the file in the
+     * scene's assets.videos and use a video node as a group's luma matte.
      * @param {string} name @param {TrackOptions} [o]
      */
     matte(name, o = {}) {
       const track = get(name)
       if (track.kind !== 'matte') throw new RangeError(`tracking: "${name}" is a ${track.kind} track, not a matte`)
-      const n = track.confidence.length
+      const n = Math.max(1, track.confidence.length)
       const rate = Number(track.raw.rate) || Number(json.fps)
+      if (!(rate > 0)) throw new RangeError(`tracking: matte "${name}" needs a positive frame rate, got ${rate}`)
       return {
         file: String(track.raw.file),
         time: (/** @type {number} */ t) => (Math.min(Math.max(frameOf(clipTime(o, t)) - track.first, 0), n - 1) + 0.5) / rate,
       }
     },
     /**
-     * A 3D camera that blender/solve.py solved, as a Value: its world matrix (16 numbers, column by column, as
-     * three.js's Matrix4.fromArray reads it) and vertical field of view in degrees, for a three.js layer over the shot.
+     * A solved 3D camera track as a Value: its world matrix (16 numbers, column by column, as three.js's
+     * Matrix4.fromArray reads it) and vertical field of view in degrees, for a three.js layer over the shot.
      * @param {string} name @param {TrackOptions} [o]
      * @returns {(t: number) => { matrix: number[], fov: number, aspect: number }}
      */

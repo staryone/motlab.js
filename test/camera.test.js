@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { scene, group, rect, track, verify, ease } from '../src/index.js'
+import { scene, group, rect, text, shape, mesh, path, track, verify, ease } from '../src/index.js'
 import { camera, plane, vcam, shots, mixViews, follow, trauma, shake, punch, project, cameraSpeed } from '../src/addons/camera.js'
 
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`)
@@ -259,4 +259,15 @@ test('motionBlur samples: auto takes as many moments as the fastest point needs,
   assert.throws(() => group({ motionBlur: { samples: 'some' } }), /'auto' or a whole number/)
   assert.throws(() => group({ motionBlur: { samples: 'auto', step: 0 } }), /step must be above 0/)
   assert.equal(verify(make(group({ motionBlur: { samples: 'auto' } }, [rect({ x: t => 300 * Math.sin(t * 3), w: 10, h: 10 })])), { fps: 10 }).ok, true)
+
+  const rotatingText = make(group({ motionBlur: { samples: 'auto' } }, [text({ text: 'MOTION', font: '700 40px sans-serif', rotation: t => 360 * t })])).evaluate(1)[0]
+  assert.ok(rotatingText.type === 'layer' && (rotatingText.samples?.length ?? 0) > 2, 'rotating text triggers auto motion blur')
+  const stillText = make(group({ motionBlur: { samples: 'auto' } }, [text({ text: 'STILL', font: '700 40px sans-serif' })])).evaluate(1)[0]
+  assert.ok(stillText.type === 'layer' && stillText.items && !stillText.samples, 'still text needs no extra samples')
+
+  const morphingShape = make(group({ motionBlur: { samples: 'auto' } }, [shape({ path: t => path().rect(0, 0, 10 + 600 * t, 10) })])).evaluate(1)[0]
+  assert.ok(morphingShape.type === 'layer' && (morphingShape.samples?.length ?? 0) > 2, 'in-place shape growth triggers auto motion blur')
+
+  const deformingMesh = make(group({ motionBlur: { samples: 'auto' } }, [mesh({ src: 'a', points: t => [0, 0, 600 * t, 0, 0, 10], uvs: [0, 0, 10, 0, 0, 10], triangles: [0, 1, 2] })])).evaluate(1)[0]
+  assert.ok(deformingMesh.type === 'layer' && (deformingMesh.samples?.length ?? 0) > 2, 'deforming mesh vertices trigger auto motion blur')
 })

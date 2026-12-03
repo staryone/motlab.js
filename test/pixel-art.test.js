@@ -80,6 +80,7 @@ test('pixelate gives every block its alpha-weighted mean, starting at the top le
   assert.deepEqual([...data.subarray(0, 4)], [170, 0, 85, 191])
   assert.deepEqual([...data.subarray(12, 16)], [170, 0, 85, 191])
   assert.deepEqual([...data.subarray(8, 12)], [9, 9, 9, 255], 'the partial block at the right edge')
+  assert.throws(() => applyPixelate(data, 3, 2, 0), /block must be above 0/)
 })
 
 test('the pixel art builders leave out what is not given', () => {
