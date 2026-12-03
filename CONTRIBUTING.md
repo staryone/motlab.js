@@ -17,6 +17,9 @@ npm run test:types     # makes types/ from the JSDoc and compiles a TypeScript u
 npm run test:browser   # runs test/browser in headless Chrome or Edge; set BROWSER to pick one
 ```
 
+CI runs these on every push and pull request to `main`, the browser checks in headless Chrome on Linux, along with
+`npm pack --dry-run`, `publint` and `@arethetypeswrong/cli`.
+
 ## Layout
 
 | Path | Contents |

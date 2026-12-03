@@ -7,8 +7,8 @@
 JavaScript deterministic motion engine.
 
 A scene is a tree of nodes whose properties are functions of time, so every frame is a pure function of `t`. The same
-scene can be scrubbed in any order, verified frame by frame, rendered to Canvas 2D, WebGL2, SVG, PNG sequences or sprite
-sheets, played live, or paired with a CLI renderer for MP4 video export. Zero runtime dependencies.
+scene can be scrubbed in any order, verified frame by frame, played live, or rendered to Canvas 2D, WebGL2, SVG, PNG
+sequences or sprite sheets. Zero runtime dependencies.
 
 [API reference](llms.txt) | [Stability](docs/stability.md) | [Changelog](CHANGELOG.md) | [Contributing](CONTRIBUTING.md)
 
@@ -83,8 +83,9 @@ import map. Each adapter takes its library as an argument, so install that libra
 
 ## Browser support
 
-The core needs ES2022 modules. The WebGL2 renderer needs WebGL2, footage needs WebCodecs. Tested in Edge 158 and
-Chromium 156; Firefox and Safari are not tested yet. Node 24 runs the core and the tests.
+The core needs ES2022 modules. The WebGL2 renderer needs WebGL2, footage needs WebCodecs. CI runs the browser checks
+in headless Chrome on Linux, with WebGL2 through SwiftShader, and they have also passed in Edge 158 and Chromium 156 on
+Windows. Firefox and Safari are not tested yet. Node 24 runs the core and the tests.
 
 ## License
 
