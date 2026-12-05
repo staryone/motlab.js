@@ -12,7 +12,15 @@ sequences or sprite sheets. Zero runtime dependencies.
 
 [API reference](llms.txt) | [Stability](docs/stability.md) | [Changelog](CHANGELOG.md) | [Contributing](CONTRIBUTING.md)
 
-> Pre-1.0 release (`0.2.0`). The API may change before `1.0.0`.
+> **Experimental (`0.2.1`):** `motlab.js` is still experimental and pre-1.0. APIs and behaviour may change before `1.0.0`.
+>
+> **Not `motlab` CLI:** `motlab.js` is a standalone JavaScript motion engine library, not the `motlab` CLI tool. Right now, `motlab` CLI still builds scenes with plain Canvas and does not use `motlab.js` yet. If you are looking for the `motlab` CLI and video viewer, install `@motlab/cli` instead:
+>
+> ```sh
+> npm install -g @motlab/cli
+> ```
+>
+> See [staryone/motlab](https://github.com/staryone/motlab) for the CLI repository.
 
 ## Installation
 

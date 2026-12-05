@@ -3,6 +3,14 @@
 Changes are grouped as Added, Changed, Deprecated, Removed, Fixed and Experimental, and each release lists its date.
 What counts as stable is set out in [docs/stability.md](docs/stability.md).
 
+## 0.2.1 - 2026-12-05
+
+### Changed
+
+- Clarified in `README.md`, `docs/stability.md` and `llms.txt` that `motlab.js` is currently experimental (pre-1.0)
+  and is distinct from `motlab` CLI (`@motlab/cli`, which still uses plain Canvas and does not use `motlab.js` yet,
+  installed with `npm install -g @motlab/cli`).
+
 ## 0.2.0 - 2026-12-03
 
 ### Added

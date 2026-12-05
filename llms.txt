@@ -2,7 +2,9 @@
 
 > JavaScript deterministic motion engine, with no runtime dependencies. A scene is a tree of
 > nodes whose properties are functions of time. `scene.evaluate(t)` turns it into a display list for any t, in any
-> order, and a renderer draws that list. Release 0.2.0: the API below is what exists today.
+> order, and a renderer draws that list. Experimental release 0.2.1 (pre-1.0; APIs may change before 1.0.0).
+> Note: `motlab.js` is not the `motlab` CLI (`@motlab/cli`). Currently `motlab` CLI still uses plain Canvas and does
+> not use `motlab.js` yet; install the CLI with `npm install -g @motlab/cli`.
 
 ## The one rule
 

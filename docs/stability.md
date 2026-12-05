@@ -1,7 +1,10 @@
 # Stability
 
-During `0.x` pre-1.0 releases (starting at `0.1.0`), minor versions may change APIs and list every breaking change in
-[CHANGELOG.md](../CHANGELOG.md).
+`motlab.js` is currently **experimental** throughout its `0.x` pre-1.0 releases (starting at `0.1.0`). APIs and
+behaviour may change in minor releases, with every change listed in [CHANGELOG.md](../CHANGELOG.md).
+
+Note that `motlab.js` is a standalone JavaScript library and is not `motlab` CLI (`@motlab/cli`, which currently uses
+plain Canvas and does not use `motlab.js` yet; install the CLI via `npm install -g @motlab/cli`).
 
 From 1.0.0, motlab.js follows semantic versioning, and every public export is either stable or experimental. Public
 means reachable through the package's exports: `motlab.js`, `motlab.js/renderer/*`, `motlab.js/addons/*` and
